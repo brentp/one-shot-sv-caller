@@ -4,19 +4,21 @@ mod evidence;
 mod filter;
 mod hts;
 mod insertion;
+mod junction;
 mod local_asm;
 mod repeat_asm;
 mod stats;
 mod vcf;
 
 use crate::cluster::{
-    call_contig_candidates, cluster_pairs_and_merge, cluster_splits,
-    prefer_recruited_insertions, reconstruct_templated_insertions,
+    call_contig_candidates, cluster_pairs_and_merge, cluster_splits, drop_chained_pairs,
+    prefer_recruited_insertions, reconstruct_templated_insertions, report_tandem_copies,
 };
 use crate::evidence::{extract_evidence, read_margin, ChunkEvidence};
 use crate::filter::filter_and_genotype;
 use crate::hts::{parallel, BamReader, FastaReader};
 use crate::insertion::{call_insertions, find_loci};
+use crate::junction::test_junctions;
 use crate::stats::SampleProfile;
 use crate::vcf::write_vcf;
 use std::collections::HashMap;
@@ -277,7 +279,6 @@ fn main() {
     filter_and_genotype(
         &mut all_cands,
         &cfg.bam,
-        cfg.normal.as_deref(),
         &cfg.ref_fa,
         &contigs,
         &fasta,
@@ -285,7 +286,20 @@ fn main() {
         cfg.threads,
     )
     .expect("filtering failed");
+    test_junctions(
+        &mut all_cands,
+        &cfg.bam,
+        cfg.normal.as_deref(),
+        &cfg.ref_fa,
+        &contigs,
+        &target_regions,
+        &profile,
+        cfg.threads,
+    )
+    .expect("junction test failed");
     prefer_recruited_insertions(&mut all_cands);
+    drop_chained_pairs(&mut all_cands, &profile);
+    report_tandem_copies(&mut all_cands, &contigs, &fasta);
 
     let pass_n = write_vcf(&cfg.out, "SAMPLE", &contigs, &all_cands, &fasta)
         .expect("write vcf failed");

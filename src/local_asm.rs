@@ -1,4 +1,4 @@
-use crate::hts::{FastaReader, BAM_FMREVERSE, BAM_FREVERSE, BAM_FUNMAP};
+use crate::hts::{BAM_FMREVERSE, BAM_FREVERSE, BAM_FUNMAP};
 use crate::repeat_asm::RepeatCall;
 use crate::stats::SampleProfile;
 use std::cmp::Ordering;
@@ -1205,14 +1205,14 @@ fn for_each_seed(seq: &[u8], mut f: impl FnMut(usize, u32)) {
     }
 }
 
-struct HapIndex {
+pub(crate) struct HapIndex {
     seq: Vec<u8>,
     /// 15-mer -> list of positions in `seq` (high cap so VNTRs/tandem repeats never drop copies)
     seeds: FxHashMap<u32, Vec<u16>>,
 }
 
 impl HapIndex {
-    fn new(seq: Vec<u8>) -> Self {
+    pub fn new(seq: Vec<u8>) -> Self {
         let mut seeds: FxHashMap<u32, Vec<u16>> = FxHashMap::default();
         seeds.reserve(seq.len());
         for_each_seed(&seq, |pos, km| {
@@ -1251,7 +1251,7 @@ impl HapIndex {
 
     /// Best ungapped local alignment score (Kadane along candidate diagonals) of `read` on `self.seq`.
     /// Returns `(best_score, hap_start, hap_end)` where `[hap_start, hap_end)` is the aligned span on haplotype.
-    fn score_read(&self, read: &[u8]) -> (i32, usize, usize) {
+    pub fn score_read(&self, read: &[u8]) -> (i32, usize, usize) {
         let diag_votes = self.top_diagonals(read);
         if diag_votes.is_empty() {
             return (0, 0, 0);
@@ -1314,7 +1314,7 @@ impl HapIndex {
     /// diagonals (band `+-12bp`, match +2, mismatch -4, gap open -4, gap ext -1).
     /// Allows reads with small 1–12bp indels to align cleanly to the reference haplotype so they
     /// cannot falsely vote for a >=30bp SV, while >=30bp SVs cannot fit inside the `+-12bp` band.
-    fn score_read_banded_small_indel(&self, read: &[u8]) -> i32 {
+    pub fn score_read_banded_small_indel(&self, read: &[u8]) -> i32 {
         let diag_votes = self.top_diagonals(read);
         if diag_votes.is_empty() {
             return 0;
@@ -1397,70 +1397,6 @@ impl HapIndex {
         }
         best_overall
     }
-}
-
-/// Check local read-pair insert size and inner-vs-flank read depth consistency for large
-/// assembled deletions (`del_len >= max(160, 1.8 * isize_sd)`). Rejects repeat-shortcut
-/// deletions that show NEITHER enlarged spanning insert sizes NOR an internal depth drop.
-fn passes_large_del_consistency(
-    del_start: i64,
-    del_end: i64,
-    reads: &[&LocalRead],
-    profile: &SampleProfile,
-) -> bool {
-    let del_len = del_end - del_start;
-    let min_check = (profile.isize_sd * 1.8).round().max(160.0) as i64;
-    if del_len < min_check {
-        return true;
-    }
-
-    let flank_w = 180i64;
-    let l_s = del_start - flank_w;
-    let l_e = del_start - 15;
-    let r_s = del_end + 15;
-    let r_e = del_end + flank_w;
-    let in_s = del_start + 20;
-    let in_e = del_end - 20;
-    if in_e <= in_s + 20 {
-        return true;
-    }
-
-    let mut flank_bases = 0i64;
-    let mut inner_bases = 0i64;
-    let mut enlarged_pairs = 0usize;
-    let isz_thresh = (profile.isize_median + (del_len as f64) * 0.60)
-        .max(profile.isize_median + profile.isize_sd * 2.2) as i64;
-
-    for r in reads {
-        if r.is_unmapped() {
-            continue;
-        }
-        let ov_l = (r.ref_end.min(l_e) - r.pos.max(l_s)).max(0);
-        let ov_r = (r.ref_end.min(r_e) - r.pos.max(r_s)).max(0);
-        let ov_in = (r.ref_end.min(in_e) - r.pos.max(in_s)).max(0);
-        flank_bases += ov_l + ov_r;
-        inner_bases += ov_in;
-
-        if r.isize > 0 && r.mapq >= 10 {
-            let frag_s = r.pos;
-            let frag_e = r.pos + r.isize as i64;
-            if frag_s <= del_start && frag_e >= del_end && r.isize as i64 >= isz_thresh {
-                enlarged_pairs += 1;
-            }
-        }
-    }
-
-    let flank_dp = flank_bases as f64 / (2 * (flank_w - 15)).max(1) as f64;
-    let inner_dp = inner_bases as f64 / (in_e - in_s).max(1) as f64;
-    if flank_dp < 5.0 {
-        return true;
-    }
-    let dp_ratio = inner_dp / flank_dp;
-    // Reject when there is NEITHER an internal depth drop NOR enlarged spanning insert-size pairs
-    if dp_ratio > 0.85 && enlarged_pairs < 2 {
-        return false;
-    }
-    true
 }
 
 /// Validate a candidate SV `(sv_off, ref_a, alt_a)` against `ref_win`, precomputed null
@@ -1648,15 +1584,8 @@ fn validate_sv_against_reads(
         {
             return None;
         }
-    } else {
-        if alt_left_span < min_supp {
-            return None;
-        }
-        let del_s = win_start + sv_ref_l as i64;
-        let del_e = win_start + sv_ref_r as i64;
-        if !passes_large_del_consistency(del_s, del_e, reads, profile) {
-            return None;
-        }
+    } else if alt_left_span < min_supp {
+        return None;
     }
 
     let is_long_local_repeat_ins = is_ins
@@ -1724,14 +1653,21 @@ fn has_repeat_kmers(seq: &[u8], k: usize) -> bool {
     false
 }
 
-/// Assemble an active locus `[loc_start, loc_end]` from a pre-fetched reference window and local reads.
+/// Reference on either side of an active locus in its assembly window.
+pub const ASM_FLANK: i64 = 300;
+
+/// Assemble an active locus from the reference window around it and local reads.
 pub fn assemble_locus_with_ref(
     tid: i32,
     win_start: i64,
     ref_win: &[u8],
-    reads: &[&LocalRead],
+    mut reads: Vec<&LocalRead>,
     profile: &SampleProfile,
 ) -> Vec<AssembledSv> {
+    // Reads that reach beyond the window would make the reference sequence there look inserted
+    let win_end = win_start + ref_win.len() as i64;
+    reads.retain(|r| r.pos >= win_start && r.ref_end <= win_end);
+    let reads = reads.as_slice();
     if ref_win.len() < 120 || reads.len() < 6 {
         return Vec::new();
     }
@@ -1741,7 +1677,8 @@ pub fn assemble_locus_with_ref(
     }
 
     let rlen = profile.read_len.max(70) as usize;
-    let local_dp = (reads.len() * rlen) / ref_win.len().max(1);
+    // Reads lie within the window, so their starts span less than its length
+    let local_dp = (reads.len() * rlen) / ref_win.len().saturating_sub(rlen).max(rlen);
     if local_dp as f64 > profile.max_local_depth() {
         return Vec::new();
     }
@@ -1907,26 +1844,6 @@ pub fn assemble_locus_with_ref(
     Vec::new()
 }
 
-/// Assemble an active locus by fetching the reference window via `FastaReader`.
-pub fn assemble_active_locus(
-    tid: i32,
-    chrom: &str,
-    loc_start: i64,
-    loc_end: i64,
-    reads: &[&LocalRead],
-    fasta: &FastaReader,
-    profile: &SampleProfile,
-) -> Vec<AssembledSv> {
-    let flank = 300i64;
-    let win_start = (loc_start - flank).max(0);
-    let win_end = loc_end + flank;
-    let ref_win = match fasta.fetch(chrom, win_start, win_end - 1) {
-        Some(s) if s.len() >= 120 => s,
-        _ => return Vec::new(),
-    };
-    assemble_locus_with_ref(tid, win_start, &ref_win, reads, profile)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1951,9 +1868,11 @@ mod tests {
                 let start = (i * (hap.len() - read_len)) / n_reads.max(1);
                 let seq = hap[start..start + read_len].to_vec();
                 let is_unmap = hap_idx == 1 && start > 220 && start + read_len < hap.len() - 220;
+                // Keep reads of a longer allele within the reference window
+                let pos = 1000 + start.min(ref_hap.len() - read_len) as i64;
                 reads.push(LocalRead {
-                    pos: 1000 + start as i64,
-                    ref_end: 1000 + (start + read_len) as i64,
+                    pos,
+                    ref_end: pos + read_len as i64,
                     isize: 400,
                     mapq: if is_unmap { 60 } else { 60 },
                     flag: if i % 2 == 0 { 0 } else { BAM_FREVERSE },
@@ -2035,7 +1954,7 @@ mod tests {
         let read_refs: Vec<&LocalRead> = reads.iter().collect();
         let profile = SampleProfile::default();
 
-        let svs = assemble_locus_with_ref(0, 1000, &ref_win, &read_refs, &profile);
+        let svs = assemble_locus_with_ref(0, 1000, &ref_win, read_refs, &profile);
         assert_eq!(svs.len(), 1, "expected 1 assembled DEL, got {:?}", svs.len());
         let sv = &svs[0];
         let net = sv.alt_seq.len() as i64 - sv.ref_seq.len() as i64;
@@ -2063,7 +1982,7 @@ mod tests {
         let read_refs: Vec<&LocalRead> = reads.iter().collect();
         let profile = SampleProfile::default();
 
-        let svs = assemble_locus_with_ref(0, 2000, &ref_win, &read_refs, &profile);
+        let svs = assemble_locus_with_ref(0, 1000, &ref_win, read_refs, &profile);
         assert_eq!(svs.len(), 1, "expected 1 assembled INS, got {:?}", svs.len());
         let sv = &svs[0];
         let net = sv.alt_seq.len() as i64 - sv.ref_seq.len() as i64;
@@ -2095,12 +2014,24 @@ mod tests {
         let read_refs: Vec<&LocalRead> = reads.iter().collect();
         let profile = SampleProfile::default();
 
-        let svs = assemble_locus_with_ref(0, 3000, &ref_win, &read_refs, &profile);
+        let svs = assemble_locus_with_ref(0, 1000, &ref_win, read_refs, &profile);
         assert_eq!(svs.len(), 1, "expected 1 assembled tandem-repeat INS, got {}", svs.len());
         let sv = &svs[0];
         let net = sv.alt_seq.len() as i64 - sv.ref_seq.len() as i64;
         assert_eq!(net, 150, "expected +150bp tandem repeat INS, got {}", net);
         assert!(sv.alt_frags.len() >= 4);
+    }
+
+    #[test]
+    fn reference_beyond_the_window_does_not_look_inserted() {
+        // Two adjacent elements recur right after the window, there with 40 bp between them
+        let (a, x, b) = (pseudo_dna(50, 31), pseudo_dna(40, 32), pseudo_dna(50, 33));
+        let inside = [&pseudo_dna(300, 34)[..], &a, &b, &pseudo_dna(250, 35)].concat();
+        let seq = [&inside[..], &a, &x, &b, &pseudo_dna(300, 36)].concat();
+        let reads = simulate_het_reads(&seq, &seq, 150, 60);
+        let near = reads.iter().filter(|r| r.pos < 1050 + inside.len() as i64).collect();
+        let svs = assemble_locus_with_ref(0, 1000, &inside, near, &SampleProfile::default());
+        assert!(svs.is_empty(), "{:?}", svs.iter().map(|s| (s.pos, s.alt_seq.len())).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2131,7 +2062,7 @@ mod tests {
         let read_refs: Vec<&LocalRead> = reads.iter().collect();
         let profile = SampleProfile::default();
 
-        let svs = assemble_locus_with_ref(0, 5000, &ref_win, &read_refs, &profile);
+        let svs = assemble_locus_with_ref(0, 1000, &ref_win, read_refs, &profile);
         assert!(svs.is_empty(), "expected 0 SVs for a 3bp deletion near repeat, got {:?}", svs.len());
     }
 }

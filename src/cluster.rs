@@ -1,8 +1,10 @@
 use crate::assemble::{assemble_opposing_clip_indels, build_ins_consensus};
 use crate::evidence::{ChunkEvidence, Dir, DiscPair, IndelEv, SplitEv};
 use crate::hts::{revcomp, FastaReader};
-use crate::repeat_asm::{RepeatCall, MAX_CORE, MIN_CALL_PROB};
+use crate::repeat_asm::{repeat_interval, RepeatCall, MAX_CORE, MIN_CALL_PROB};
 use crate::stats::SampleProfile;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum SvType {
@@ -718,6 +720,118 @@ pub fn prefer_recruited_insertions(cands: &mut Vec<SvCandidate>) {
     });
 }
 
+/// A breakend: contig, position, direction.
+type End = (i32, i64, Dir);
+
+/// Is there a chain of junctions from breakend `from` to `to` that a fragment can span? The offsets at both ends and
+/// the segments between junctions must add up to at most `max` bases. `links` has each junction in both directions.
+/// Reads may reach `overrun` bases past a breakend: the ends of mates are estimates.
+fn chained(from: End, to: End, max: i64, overrun: i64, links: &[[End; 2]]) -> bool {
+    // Distance from the end of a read to a breakend that it faces
+    let offset = |read: End, end: End| {
+        let d = if end.2 == Dir::Plus { end.1 - read.1 } else { read.1 - end.1 };
+        (read.0 == end.0 && read.2 == end.2 && d >= -overrun).then_some(d.max(0))
+    };
+    let mut seen = vec![false; links.len()];
+    // Shortest first
+    let mut todo: BinaryHeap<Reverse<(i64, usize)>> =
+        links.iter().enumerate().filter_map(|(i, l)| Some(Reverse((offset(from, l[0])?, i)))).collect();
+    while let Some(Reverse((length, i))) = todo.pop() {
+        if length > max {
+            return false;
+        }
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let exit = links[i][1];
+        if offset(to, exit).is_some_and(|d| length + d <= max) {
+            return true;
+        }
+        // The derived sequence runs from `exit` away from the junction to another breakend
+        todo.extend(links.iter().enumerate().filter_map(|(j, &[next, _])| {
+            let segment = if exit.2 == Dir::Plus { exit.1 - next.1 } else { next.1 - exit.1 };
+            (next.0 == exit.0 && next.2 != exit.2 && segment >= 0).then_some(Reverse((length + segment, j)))
+        }));
+    }
+    false
+}
+
+/// Drop passing calls known only from read pairs if a chain of precise junctions, somatic or germline, joins their breakends:
+/// a fragment across a short segment between two junctions looks like a direct junction of its outer ends.
+pub fn drop_chained_pairs(cands: &mut Vec<SvCandidate>, profile: &SampleProfile) {
+    let ends = |c: &SvCandidate| [(c.tid1, c.pos1, c.dir1), (c.tid2, c.pos2, c.dir2)];
+    // Small deletions do not make pairs discordant
+    let min_del = (profile.isize_sd * 1.5) as i64;
+    let links: Vec<[End; 2]> = cands
+        .iter()
+        .filter(|c| ["PASS", "GERMLINE"].contains(&c.filter) && !c.imprecise && c.svtype != SvType::Ins)
+        .filter(|c| c.svtype != SvType::Del || c.svlen.abs() >= min_del)
+        .flat_map(|c| [ends(c), [ends(c)[1], ends(c)[0]]])
+        .collect();
+    // The breakends of these calls are the inner ends of the reads
+    let max = profile.isize_max - 2 * profile.read_len;
+    cands.retain(|c| {
+        let [from, to] = ends(c);
+        c.filter != "PASS" || !c.imprecise || c.svtype == SvType::Ins || !chained(from, to, max, profile.read_len, &links)
+    });
+}
+
+/// Offset `k` of the interval whose tandem duplication equals inserting `ins` between `left` and `right`, the
+/// reference sequences of the same length around the insertion: the copy is `right[..k]` after `left[k..]`.
+/// The leftmost of the best offsets, if at most 5% of the bases differ.
+fn tandem_offset(left: &[u8], ins: &[u8], right: &[u8]) -> Option<usize> {
+    let n = ins.len();
+    if n == 0 || left.len() != n || right.len() != n {
+        return None;
+    }
+    let differs = |a: u8, b: u8| !a.eq_ignore_ascii_case(&b) as usize;
+    let mut mismatches: usize = (0..n).map(|i| differs(ins[i], left[i])).sum();
+    let mut best = (mismatches, 0);
+    for i in 0..n {
+        mismatches = mismatches + differs(ins[i], right[i]) - differs(ins[i], left[i]);
+        best = best.min((mismatches, i + 1));
+    }
+    (best.0 * 20 <= n).then_some(best.1)
+}
+
+/// Turn passing insertions of a tandem copy of the adjacent reference into duplications, unless the same duplication
+/// passes already. Alleles from repeat assembly stay insertions if the sequence around them repeats already in the
+/// reference, because then they change the copy number of a repeat.
+pub fn report_tandem_copies(cands: &mut [SvCandidate], contigs: &[(String, i64)], fasta: &FastaReader) {
+    let is_dup = |c: &&SvCandidate| c.filter == "PASS" && c.svtype == SvType::Dup;
+    let mut dups: Vec<_> = cands.iter().filter(is_dup).map(|c| (c.tid1, c.pos1, c.pos2)).collect();
+    for c in cands.iter_mut().filter(|c| c.filter == "PASS" && c.svtype == SvType::Ins) {
+        let ins = match c.ref_seq.len() {
+            0 => &c.alt_seq[..],
+            1 => &c.alt_seq[1..],
+            _ => continue,
+        };
+        let (chrom, at, n) = (&contigs[c.tid1 as usize].0, c.pos1 + 1, ins.len() as i64);
+        if at < n {
+            continue;
+        }
+        let Some(around) = fasta.fetch(chrom, at - n, at + n - 1).filter(|s| s.len() == 2 * ins.len()) else { continue };
+        let mid = ins.len();
+        if c.repeat.is_some() && repeat_interval(&around, mid, mid, mid, 2 * mid) != (mid, mid) {
+            continue;
+        }
+        let (left, right) = around.split_at(mid);
+        if let Some(k) = tandem_offset(left, ins, right) {
+            c.svtype = SvType::Dup;
+            (c.dir1, c.dir2) = (Dir::Minus, Dir::Plus);
+            c.pos1 = at - n + k as i64;
+            c.pos2 = c.pos1 + n - 1;
+            c.svlen = n;
+            let near = |a: i64, b: i64| (a - b).abs() <= 50.min(n / 2);
+            if dups.iter().any(|d| d.0 == c.tid1 && near(d.1, c.pos1) && near(d.2, c.pos2)) {
+                c.filter = "DUPLICATE";
+            } else {
+                dups.push((c.tid1, c.pos1, c.pos2));
+            }
+        }
+    }
+}
+
 fn dedup_candidates(mut cands: Vec<SvCandidate>) -> Vec<SvCandidate> {
     cands.sort_by(|a, b| {
         b.total_support()
@@ -1114,6 +1228,52 @@ fn reconstruct_templated_insertions_with<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairs_across_a_short_segment_are_explained_by_its_junctions() {
+        let (plus, minus) = (Dir::Plus, Dir::Minus);
+        // Contig 0 joins contig 2 through a 200 bp segment of contig 1
+        let call = |a: End, b: End, imprecise| SvCandidate {
+            tid1: a.0, pos1: a.1, dir1: a.2, tid2: b.0, pos2: b.1, dir2: b.2, svtype: SvType::Bnd, imprecise, ..Default::default()
+        };
+        let pairs = call((0, 990, plus), (2, 3005, minus), true);
+        let run = |segment_end| {
+            let mut cands = vec![
+                call((0, 1000, plus), (1, 5000, minus), false),
+                call((1, segment_end, plus), (2, 3000, minus), false),
+                pairs.clone(),
+                call((0, 990, plus), (2, 3005, plus), true), // other orientation
+                SvCandidate { svtype: SvType::Ins, ..pairs.clone() },
+            ];
+            drop_chained_pairs(&mut cands, &SampleProfile::default()); // inserts up to 950
+            cands.len()
+        };
+        assert_eq!(run(5200), 4);
+        assert_eq!(run(5640), 5); // more bases than between two reads, with the offsets
+        assert_eq!(run(4800), 5); // the second junction lies behind the first
+        // A small deletion does not explain pairs across a larger one, but one of about the same size does
+        let del = |from, to, imprecise| SvCandidate {
+            svtype: SvType::Del, svlen: from + 1 - to, ..call((0, from, plus), (0, to, minus), imprecise)
+        };
+        for (to, left) in [(1300, 2), (2000, 1)] {
+            let mut cands = vec![del(1000, 2100, true), del(1200, to, false)];
+            drop_chained_pairs(&mut cands, &SampleProfile::default());
+            assert_eq!(cands.len(), left);
+        }
+    }
+
+    #[test]
+    fn tandem_copies_are_found_wherever_the_insertion_was_placed() {
+        let reference = b"GATTACAGGCTTACCGATCGTTAGCAACTGGTCCATGCAA";
+        let (a, b) = (13, 22); // duplicated half-open interval, without homology at its ends
+        let n = b - a;
+        let allele = [&reference[..b], &reference[a..]].concat();
+        for at in a..=b {
+            let found = tandem_offset(&reference[at - n..at], &allele[at..at + n], &reference[at..at + n]);
+            assert_eq!(found.map(|k| at - n + k), Some(a));
+        }
+        assert_eq!(tandem_offset(&reference[4..13], b"TTGCATTCA", &reference[13..22]), None);
+    }
 
     #[test]
     fn test_dedup_keeps_strong_and_distinct_length_alleles() {

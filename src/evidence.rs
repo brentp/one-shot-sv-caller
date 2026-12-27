@@ -4,7 +4,7 @@ use crate::hts::{
     CIGAR_D, CIGAR_EQ, CIGAR_H, CIGAR_I, CIGAR_M, CIGAR_N, CIGAR_S, CIGAR_X,
 };
 use crate::insertion::Anchor;
-use crate::local_asm::{assemble_active_locus, ActiveLocus, AssembledSv, LocalRead};
+use crate::local_asm::{assemble_locus_with_ref, ActiveLocus, AssembledSv, LocalRead, ASM_FLANK};
 use crate::repeat_asm::{call_repeat_locus, repeat_interval, RepeatLocus, MAX_CORE};
 use crate::stats::SampleProfile;
 use std::collections::{HashMap, VecDeque};
@@ -511,9 +511,9 @@ fn flush_ready_loci(
         if !owned.contains(&start) {
             continue;
         }
-        let gathered = gather((start - 350).max(0), end + 350);
-        if gathered.len() >= 6 {
-            out.append(&mut assemble_active_locus(tid, chrom, start, end, &gathered, fasta, profile));
+        let window = ((start - ASM_FLANK).max(0), end + ASM_FLANK);
+        if let Some(ref_win) = fasta.fetch(chrom, window.0, window.1 - 1) {
+            out.append(&mut assemble_locus_with_ref(tid, window.0, &ref_win, gather(window.0, window.1), profile));
         }
     }
 }
