@@ -1,6 +1,8 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 #[repr(C)]
 struct OssvBam {
@@ -15,7 +17,8 @@ struct FaidxT {
 extern "C" {
     fn ossv_bam_open(path: *const c_char, ref_path: *const c_char, threads: c_int) -> *mut OssvBam;
     fn ossv_bam_close(b: *mut OssvBam);
-    fn ossv_bam_skip_aux(b: *mut OssvBam);
+    fn ossv_bam_fast_seeks(b: *mut OssvBam);
+    fn ossv_bam_seek_window(b: *const OssvBam) -> i64;
     fn ossv_bam_n_targets(b: *const OssvBam) -> c_int;
     fn ossv_bam_target_name(b: *const OssvBam, tid: c_int) -> *const c_char;
     fn ossv_bam_target_len(b: *const OssvBam, tid: c_int) -> i64;
@@ -85,9 +88,15 @@ impl BamReader {
         Ok(Self { ptr })
     }
 
-    /// Leave auxiliary tags undecoded, which makes scattered CRAM seeks cheaper.
-    pub fn skip_aux(&mut self) {
-        unsafe { ossv_bam_skip_aux(self.ptr) }
+    /// Make scattered CRAM seeks cheaper: auxiliary tags are left undecoded and the reference checksum of
+    /// each slice unchecked; the scan for evidence verifies it within the regions called.
+    pub fn fast_seeks(&mut self) {
+        unsafe { ossv_bam_fast_seeks(self.ptr) }
+    }
+
+    /// Seeks decode from the last multiple of this position, whatever they return first.
+    pub fn seek_window(&self) -> i64 {
+        unsafe { ossv_bam_seek_window(self.ptr) }
     }
 
     pub fn n_targets(&self) -> usize {
@@ -262,6 +271,15 @@ impl Drop for FastaReader {
     }
 }
 
+/// Reference bases an alignment covers.
+pub fn ref_length(cigar: &[u32]) -> i64 {
+    cigar
+        .iter()
+        .filter(|&&c| matches!(c & 0xF, CIGAR_M | CIGAR_EQ | CIGAR_X | CIGAR_D | CIGAR_N))
+        .map(|&c| (c >> 4) as i64)
+        .sum()
+}
+
 pub fn revcomp(seq: &[u8]) -> Vec<u8> {
     seq.iter()
         .rev()
@@ -273,4 +291,35 @@ pub fn revcomp(seq: &[u8]) -> Vec<u8> {
             _ => b'N',
         })
         .collect()
+}
+
+/// Run `work` on items `0..n` from several threads, each with its own readers, set to
+/// `BamReader::fast_seeks` if `scattered`.
+pub fn parallel(
+    n: usize,
+    threads: usize,
+    bam: &str,
+    ref_fa: &str,
+    scattered: bool,
+    work: impl Fn(usize, &mut BamReader, &FastaReader) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let run = || {
+            let mut reader = BamReader::open(bam, ref_fa, 1)?;
+            if scattered {
+                reader.fast_seeks();
+            }
+            let fasta = FastaReader::open(ref_fa)?;
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return Ok(());
+                }
+                work(i, &mut reader, &fasta)?;
+            }
+        };
+        let handles: Vec<_> = (0..threads.min(n)).map(|_| scope.spawn(run)).collect();
+        handles.into_iter().try_for_each(|h| h.join().expect("worker panicked"))
+    })
 }

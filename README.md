@@ -15,6 +15,8 @@ cargo build --release
 ./target/release/ossv --bam sample.cram --ref GRCh38.fa --out calls.vcf [--normal normal.bam] [--region chr20] [--threads 4]
 ```
 
+On x86-64 the build needs a CPU with AVX2 (2013 or later); remove `.cargo/config.toml` for older ones.
+
 ## HG002 results
 
 | Caller | Precision | Recall | F1 |

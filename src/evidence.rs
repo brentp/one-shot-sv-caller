@@ -1,5 +1,5 @@
 use crate::hts::{
-    revcomp, BamReader, FastaReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FPAIRED,
+    ref_length, revcomp, BamReader, FastaReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FPAIRED,
     BAM_FQCFAIL, BAM_FREAD1, BAM_FREVERSE, BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP,
     CIGAR_D, CIGAR_EQ, CIGAR_H, CIGAR_I, CIGAR_M, CIGAR_N, CIGAR_S, CIGAR_X,
 };
@@ -8,6 +8,7 @@ use crate::local_asm::{assemble_active_locus, ActiveLocus, AssembledSv, LocalRea
 use crate::repeat_asm::{call_repeat_locus, repeat_interval, RepeatLocus, MAX_CORE};
 use crate::stats::SampleProfile;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Dir {
@@ -83,6 +84,11 @@ pub struct ChunkEvidence {
     /// Primary read starts per `DEPTH_BIN` bases from `depth_start`.
     pub read_starts: Vec<u32>,
     pub depth_start: i64,
+}
+
+/// Reads needed beyond a range: room for the window of a repeat at either end of it.
+pub fn read_margin(profile: &SampleProfile) -> i64 {
+    MAX_CORE as i64 + 2 * profile.repeat_flank() + 1000
 }
 
 #[derive(Debug, Clone)]
@@ -338,6 +344,20 @@ fn spanning_templated_ins(
 }
 
 impl ChunkEvidence {
+    /// Add the evidence of the range that follows.
+    pub fn append(&mut self, mut next: ChunkEvidence) {
+        self.indels.append(&mut next.indels);
+        self.intra_splits.append(&mut next.intra_splits);
+        self.inter_splits.append(&mut next.inter_splits);
+        self.clips.append(&mut next.clips);
+        self.intra_pairs.append(&mut next.intra_pairs);
+        self.inter_pairs.append(&mut next.inter_pairs);
+        self.assembled_svs.append(&mut next.assembled_svs);
+        self.anchors.append(&mut next.anchors);
+        self.supp_clips.append(&mut next.supp_clips);
+        self.read_starts.append(&mut next.read_starts);
+    }
+
     /// Mean depth over a few hundred bases around `pos`, from read starts.
     pub fn depth_near(&self, pos: i64, read_len: i64) -> f64 {
         let b = ((pos - self.depth_start) / DEPTH_BIN).max(0) as usize;
@@ -371,12 +391,7 @@ fn push_supplementary_clips(pos: i64, cigar: &[u32], min_clip: usize, out: &mut 
         out.push((pos, false));
     }
     if clipped(cigar.last()) {
-        let ref_len: i64 = cigar
-            .iter()
-            .filter(|&&c| matches!(c & 0xF, CIGAR_M | CIGAR_EQ | CIGAR_X | CIGAR_D | CIGAR_N))
-            .map(|&c| (c >> 4) as i64)
-            .sum();
-        out.push((pos + ref_len, true));
+        out.push((pos + ref_length(cigar), true));
     }
 }
 
@@ -397,12 +412,7 @@ pub fn local_read(reader: &BamReader, mut seq: Vec<u8>) -> Option<LocalRead> {
     if unmapped && ((flag & BAM_FREVERSE) != 0) == ((flag & BAM_FMREVERSE) != 0) {
         seq = revcomp(&seq);
     }
-    let ref_len: i64 = reader
-        .cigar()
-        .iter()
-        .filter(|&&c| matches!(c & 0xF, CIGAR_M | CIGAR_EQ | CIGAR_X | CIGAR_D | CIGAR_N))
-        .map(|&c| (c >> 4) as i64)
-        .sum();
+    let ref_len = ref_length(reader.cigar());
     let pos = reader.pos();
     Some(LocalRead {
         pos,
@@ -442,6 +452,7 @@ fn flush_ready_loci(
     read_buf: &VecDeque<LocalRead>,
     current_pos: i64,
     flush_all: bool,
+    owned: &Range<i64>,
     tid: i32,
     chrom: &str,
     fasta: &FastaReader,
@@ -481,6 +492,9 @@ fn flush_ready_loci(
             // Neighbouring loci can share part of a repeat: report each site once
             let reported_to = repeats.last().map_or(i64::MIN, |r| r.1);
             repeats.push((big_s + cs as i64, big_s + ce as i64));
+            if !owned.contains(&start) {
+                continue;
+            }
             let ref_win = &big[ws..we];
             let win_start = big_s + ws as i64;
             let reads = gather(win_start, big_s + we as i64);
@@ -494,6 +508,9 @@ fn flush_ready_loci(
             continue;
         }
         loci.pop_front();
+        if !owned.contains(&start) {
+            continue;
+        }
         let gathered = gather((start - 350).max(0), end + 350);
         if gathered.len() >= 6 {
             out.append(&mut assemble_active_locus(tid, chrom, start, end, &gathered, fasta, profile));
@@ -501,28 +518,29 @@ fn flush_ready_loci(
     }
 }
 
-pub fn extract_chunk_evidence(
-    bam_path: &str,
-    ref_path: &str,
+/// Evidence from the reads that start in `range`, which starts on a depth bin and is part of a chunk with
+/// its margins. Calls and active loci belong to it if they start in `range` within `chunk` itself.
+pub fn extract_evidence(
+    reader: &mut BamReader,
     tid: i32,
     chrom: &str,
-    beg: i64,
-    end: i64,
+    range: Range<i64>,
+    chunk: Range<i64>,
     fasta: &FastaReader,
     profile: &SampleProfile,
     name_to_tid: &HashMap<String, i32>,
     valid_tids: &[bool],
 ) -> Result<ChunkEvidence, String> {
-    let mut reader = BamReader::open(bam_path, ref_path, 1)?;
-    // Room for the window of a repeat at either end of the chunk
-    let buf_span = MAX_CORE as i64 + 2 * profile.repeat_flank() + 1000;
-    let seek_beg = (beg - buf_span).max(0);
-    let seek_end = end + buf_span;
+    let buf_span = read_margin(profile);
+    let owned = range.start.max(chunk.start)..range.end.min(chunk.end);
+    // The lead-in finds the same active loci and repeats before `range` as the scan of the range before
+    let seek_beg = (range.start - 2 * buf_span).max(0);
+    let seek_end = range.end + buf_span;
     reader.seek_coords(tid, seek_beg, seek_end)?;
 
     let mut ev = ChunkEvidence {
-        read_starts: vec![0; ((seek_end - seek_beg) / DEPTH_BIN + 1) as usize],
-        depth_start: seek_beg,
+        read_starts: vec![0; ((range.end - range.start + DEPTH_BIN - 1) / DEPTH_BIN) as usize],
+        depth_start: range.start,
         ..Default::default()
     };
     let mut seq_buf: Vec<u8> = Vec::with_capacity(256);
@@ -545,7 +563,7 @@ pub fn extract_chunk_evidence(
         let flag = reader.flag();
         if (flag & non_primary_flags) != 0 {
             let other = non_primary_flags & !BAM_FSUPPLEMENTARY;
-            if (flag & other) == 0 && reader.mapq() >= 15 && (beg..end).contains(&reader.pos()) {
+            if (flag & other) == 0 && reader.mapq() >= 15 && owned.contains(&reader.pos()) {
                 push_supplementary_clips(reader.pos(), reader.cigar(), min_clip, &mut ev.supp_clips);
             }
             continue;
@@ -555,7 +573,10 @@ pub fn extract_chunk_evidence(
             continue;
         }
 
-        ev.read_starts[((pos - seek_beg) / DEPTH_BIN) as usize] += 1;
+        let in_range = range.contains(&pos);
+        if in_range {
+            ev.read_starts[((pos - range.start) / DEPTH_BIN) as usize] += 1;
+        }
 
         // Flush ready active loci and evict reads too old for the longest assembly window
         if !pending_loci.is_empty() && pos > pending_loci.front().unwrap().end + 900 {
@@ -564,6 +585,7 @@ pub fn extract_chunk_evidence(
                 &read_buf,
                 pos,
                 false,
+                &owned,
                 tid,
                 chrom,
                 fasta,
@@ -586,8 +608,8 @@ pub fn extract_chunk_evidence(
 
         // Buffer the read for local assembly (reusing sequence allocations)
         if read_buf.len() < max_buf_reads {
-            if let Some(r) = local_read(&reader, free_seqs.pop().unwrap_or_default()) {
-                if r.is_unmapped() {
+            if let Some(r) = local_read(reader, free_seqs.pop().unwrap_or_default()) {
+                if r.is_unmapped() && in_range {
                     ev.anchors.push(Anchor {
                         pos,
                         end: pos,
@@ -623,7 +645,7 @@ pub fn extract_chunk_evidence(
         let mut right_clip = 0usize;
         let mut active_indel_pos: Option<i64> = None;
         let n_cigar = cigar.len();
-        let in_chunk = pos >= beg && pos < end;
+        let in_chunk = owned.contains(&pos);
 
         for (idx, &c) in cigar.iter().enumerate() {
             let op = c & 0xF;
@@ -635,7 +657,7 @@ pub fn extract_chunk_evidence(
                     ref_len += len;
                 }
                 CIGAR_D => {
-                    if in_chunk && len >= 15 && mapq >= 5 && active_indel_pos.is_none() {
+                    if len >= 15 && mapq >= 5 && active_indel_pos.is_none() {
                         active_indel_pos = Some((rpos - 1).max(0));
                     }
                     if in_chunk && len >= min_indel && mapq >= 10 {
@@ -654,7 +676,7 @@ pub fn extract_chunk_evidence(
                     ref_len += len;
                 }
                 CIGAR_I => {
-                    if in_chunk && len >= 15 && mapq >= 5 && active_indel_pos.is_none() {
+                    if len >= 15 && mapq >= 5 && active_indel_pos.is_none() {
                         active_indel_pos = Some((rpos - 1).max(0));
                     }
                     if in_chunk && len >= min_indel && mapq >= 10 {
@@ -695,7 +717,7 @@ pub fn extract_chunk_evidence(
             }
         }
 
-        if (flag & BAM_FPAIRED) != 0 && mapq >= 15 {
+        if in_range && (flag & BAM_FPAIRED) != 0 && mapq >= 15 {
             if (flag & BAM_FMUNMAP) != 0 {
                 let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
                 unmapped_mate_ends.insert(qh, pos + ref_len);
@@ -712,10 +734,6 @@ pub fn extract_chunk_evidence(
                     mate_seq: Vec::new(),
                 });
             }
-        }
-
-        if !in_chunk {
-            continue;
         }
 
         // Track active assembly signals (soft-clips >= 10bp, CIGAR indels >= 15bp, unmapped mates)
@@ -748,6 +766,10 @@ pub fn extract_chunk_evidence(
                     }
                 }
             }
+        }
+
+        if !in_chunk {
+            continue;
         }
 
         // 1. Soft-clip evidence
@@ -994,13 +1016,14 @@ pub fn extract_chunk_evidence(
         }
     });
 
-    // Flush remaining active loci at end of chunk
+    // Flush remaining active loci at the end of the scan
     if !pending_loci.is_empty() {
         flush_ready_loci(
             &mut pending_loci,
             &read_buf,
             seek_end,
             true,
+            &owned,
             tid,
             chrom,
             fasta,
@@ -1010,8 +1033,6 @@ pub fn extract_chunk_evidence(
         );
     }
 
-    // A repeat across the chunk boundary can be assembled in both chunks: the one holding the call keeps it
-    ev.assembled_svs.retain(|a| a.repeat.is_none() || (a.pos >= beg && a.pos < end));
     Ok(ev)
 }
 

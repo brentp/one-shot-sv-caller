@@ -22,6 +22,14 @@ impl Hasher for FxHasher {
         self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
     }
     #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
@@ -145,6 +153,14 @@ pub(crate) struct Kmer {
     w2: u64,
 }
 
+impl Kmer {
+    #[inline]
+    pub fn mix(&self) -> u64 {
+        const K: u64 = 0x9e37_79b9_7f4a_7c15;
+        ((self.w0.wrapping_mul(K) ^ self.w1).wrapping_mul(K) ^ self.w2).wrapping_mul(K) >> 32
+    }
+}
+
 impl Hash for Kmer {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -154,6 +170,7 @@ impl Hash for Kmer {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct KmerSpec {
     pub k: usize,
     m0: u64,
@@ -244,32 +261,33 @@ impl KmerSpec {
 
 #[inline(always)]
 pub(crate) fn base_to_2bit(b: u8) -> Option<u64> {
-    match b {
-        b'A' | b'a' => Some(0),
-        b'C' | b'c' => Some(1),
-        b'G' | b'g' => Some(2),
-        b'T' | b't' => Some(3),
-        _ => None,
-    }
+    const CODES: [u8; 256] = {
+        let mut codes = [4; 256];
+        let mut i = 0;
+        while i < 4 {
+            codes[b"ACGT"[i] as usize] = i as u8;
+            codes[b"acgt"[i] as usize] = i as u8;
+            i += 1;
+        }
+        codes
+    };
+    let code = CODES[b as usize];
+    (code < 4).then_some(code as u64)
 }
 
-pub(crate) fn extract_kmers_with_pos(seq: &[u8], spec: &KmerSpec) -> Vec<(usize, Kmer)> {
-    let mut out = Vec::with_capacity(seq.len().saturating_sub(spec.k) + 1);
-    let mut km = Kmer::default();
-    let mut run = 0usize;
-    for (i, &b) in seq.iter().enumerate() {
-        if let Some(code) = base_to_2bit(b) {
-            km = spec.push_right(km, code);
-            run += 1;
-            if run >= spec.k {
-                out.push((i + 1 - spec.k, km));
+/// K-mers of `seq` with their positions, skipping any that contain a non-ACGT base.
+pub(crate) fn kmers_with_pos<'a>(seq: &'a [u8], spec: &'a KmerSpec) -> impl Iterator<Item = (usize, Kmer)> + 'a {
+    let (mut km, mut run) = (Kmer::default(), 0usize);
+    seq.iter().enumerate().filter_map(move |(i, &b)| {
+        match base_to_2bit(b) {
+            Some(code) => {
+                km = spec.push_right(km, code);
+                run += 1;
             }
-        } else {
-            km = Kmer::default();
-            run = 0;
+            None => run = 0,
         }
-    }
-    out
+        (run >= spec.k).then(|| (i + 1 - spec.k, km))
+    })
 }
 
 // ============================================================================
@@ -379,7 +397,7 @@ fn assemble_paths_at_k(
     }
 
     // 2. Find unique reference k-mers and pick highest-coverage left & right flank anchors
-    let ref_kmers = extract_kmers_with_pos(ref_win, &spec);
+    let ref_kmers: Vec<(usize, Kmer)> = kmers_with_pos(ref_win, &spec).collect();
     let mut ref_freq: FxHashMap<Kmer, u16> = FxHashMap::default();
     for &(_, km) in &ref_kmers {
         *ref_freq.entry(km).or_insert(0) += 1;
@@ -784,6 +802,35 @@ enum CigarOp {
     Del(usize),
 }
 
+// Scaled integer scores (x4)
+const MATCH: i32 = 8;
+const MISMATCH: i32 = -20;
+const Q1: i32 = 32; // short gap open
+const E1: i32 = 8; // short gap ext
+const Q2: i32 = 120; // long gap open
+const E2: i32 = 1; // long gap ext
+
+/// Whether the best alignment can gain or lose `MIN_SV_LEN` bases at one place: false if one with a
+/// single gap of the length difference already scores more than any that does.
+fn may_hold_sv_gap(a: &[u8], b: &[u8]) -> bool {
+    let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
+    let diff = long.len() - short.len();
+    if diff >= MIN_SV_LEN {
+        return true;
+    }
+    let gap = |len: usize| if len == 0 { 0 } else { (Q1 + E1 * len as i32).min(Q2 + E2 * len as i32) };
+    // At least that much of `long` is then unmatched, and all but `diff` of it made up for by a gap in `long`
+    let bound = MATCH * (long.len() as i32 - MIN_SV_LEN as i32) - gap(MIN_SV_LEN) - gap(MIN_SV_LEN - diff);
+    // Mismatches with the gap at the end, then with it moved to the left base by base
+    let mut mm = short.iter().zip(long).filter(|(x, y)| x != y).count() as i32;
+    let mut fewest = mm;
+    for i in (0..short.len()).rev() {
+        mm += (short[i] != long[i + diff]) as i32 - (short[i] != long[i]) as i32;
+        fewest = fewest.min(mm);
+    }
+    MATCH * short.len() as i32 + (MISMATCH - MATCH) * fewest - gap(diff) <= bound
+}
+
 /// Banded two-piece affine-gap global alignment of `ref_seq` (n) and `alt_seq` (m).
 /// Uses a steep short-gap penalty and shallow long-gap penalty so 30–1000bp SV indels
 /// remain consolidated as single clean indels rather than fracturing around random matches.
@@ -803,14 +850,12 @@ fn align_two_piece_gotoh(ref_seq: &[u8], alt_seq: &[u8]) -> Option<Vec<CigarOp>>
         return None;
     }
 
-    // Scaled integer scores (x4)
-    const MATCH: i32 = 8;
-    const MISMATCH: i32 = -20;
-    const Q1: i32 = 32; // short gap open
-    const E1: i32 = 8;  // short gap ext
-    const Q2: i32 = 120; // long gap open
-    const E2: i32 = 1;   // long gap ext
     const NEG_INF: i32 = i32::MIN / 4;
+    const M: usize = 0;
+    const I1: usize = 1;
+    const D1: usize = 2;
+    const I2: usize = 3;
+    const D2: usize = 4;
 
     // Band around diagonals spanning 0..(m - n)
     let diff = m as isize - n as isize;
@@ -829,17 +874,10 @@ fn align_two_piece_gotoh(ref_seq: &[u8], alt_seq: &[u8]) -> Option<Vec<CigarOp>>
     // bit 6 = D2 came from D2 (else M)
     let mut tb = vec![0u8; rows * cols];
 
-    let mut m_prev = vec![NEG_INF; cols];
-    let mut i1_prev = vec![NEG_INF; cols];
-    let mut d1_prev = vec![NEG_INF; cols];
-    let mut i2_prev = vec![NEG_INF; cols];
-    let mut d2_prev = vec![NEG_INF; cols];
-
-    let mut m_cur = vec![NEG_INF; cols];
-    let mut i1_cur = vec![NEG_INF; cols];
-    let mut d1_cur = vec![NEG_INF; cols];
-    let mut i2_cur = vec![NEG_INF; cols];
-    let mut d2_cur = vec![NEG_INF; cols];
+    // Scores of M, I1, D1, I2, D2 in the previous and the current row, with an unreachable cell at the end
+    let mut prev = [(); 5].map(|_| vec![NEG_INF; cols + 1]);
+    let mut cur = prev.clone();
+    let mut flags = vec![0i32; cols];
 
     let j_to_c = |i: usize, j: usize| -> Option<usize> {
         let d = j as isize - i as isize;
@@ -852,136 +890,79 @@ fn align_two_piece_gotoh(ref_seq: &[u8], alt_seq: &[u8]) -> Option<Vec<CigarOp>>
 
     // Row 0
     if let Some(c0) = j_to_c(0, 0) {
-        m_prev[c0] = 0;
+        prev[M][c0] = 0;
     }
     let j_end0 = (d_hi.min(m as isize)).max(0) as usize;
     for j in 1..=j_end0 {
         if let Some(c) = j_to_c(0, j) {
-            i1_prev[c] = -(Q1 + E1 * j as i32);
-            i2_prev[c] = -(Q2 + E2 * j as i32);
-            let mut flags = 0u8;
-            if j > 1 {
-                flags |= (1 << 3) | (1 << 5);
-            }
-            tb[c] = flags;
+            prev[I1][c] = -(Q1 + E1 * j as i32);
+            prev[I2][c] = -(Q2 + E2 * j as i32);
+            tb[c] = if j > 1 { (1 << 3) | (1 << 5) } else { 0 };
         }
     }
 
     for i in 1..=n {
-        m_cur.fill(NEG_INF);
-        i1_cur.fill(NEG_INF);
-        d1_cur.fill(NEG_INF);
-        i2_cur.fill(NEG_INF);
-        d2_cur.fill(NEG_INF);
-
+        cur.iter_mut().for_each(|v| v.fill(NEG_INF));
         let j_min = (i as isize + d_lo).max(0) as usize;
         let j_max = (i as isize + d_hi).min(m as isize).max(-1);
         if j_max < 0 {
             return None;
         }
-        let j_max = j_max as usize;
         let rb = ref_seq[i - 1];
-        let row_off = i * cols;
+        let col = |j: usize| (j as isize - i as isize - d_lo) as usize;
+        let (lo, end) = (col(j_min), col(j_max as usize) + 1);
 
-        for j in j_min..=j_max {
-            let c = (j as isize - i as isize - d_lo) as usize;
-            let mut flags = 0u8;
-
-            // Deletion (from row i-1, col j -> prev band index c+1)
-            if c + 1 < cols {
-                let from_m1 = m_prev[c + 1] - Q1 - E1;
-                let from_d1 = d1_prev[c + 1] - E1;
-                if from_d1 >= from_m1 {
-                    d1_cur[c] = from_d1;
-                    flags |= 1 << 4;
-                } else {
-                    d1_cur[c] = from_m1;
-                }
-
-                let from_m2 = m_prev[c + 1] - Q2 - E2;
-                let from_d2 = d2_prev[c + 1] - E2;
-                if from_d2 >= from_m2 {
-                    d2_cur[c] = from_d2;
-                    flags |= 1 << 6;
-                } else {
-                    d2_cur[c] = from_m2;
-                }
+        // Deletions and matches depend on the previous row only, so these loops are vectorized.
+        // A deletion comes from the same query position, which is one column further in that row.
+        let [m_cur, i1_cur, d1_cur, i2_cur, d2_cur] = &mut cur;
+        let del = |open: i32, ext: i32, opened: &[i32], extended: &[i32], out: &mut [i32], flags: &mut [i32], bit: i32| {
+            for (((o, f), &m), &d) in out.iter_mut().zip(flags).zip(opened).zip(extended) {
+                let (from_m, from_d) = (m - open - ext, d - ext);
+                *o = from_m.max(from_d);
+                *f |= if from_d >= from_m { bit } else { 0 };
             }
+        };
+        let flags = &mut flags[lo..end];
+        flags.fill(0);
+        del(Q1, E1, &prev[M][lo + 1..=end], &prev[D1][lo + 1..=end], &mut d1_cur[lo..end], flags, 1 << 4);
+        del(Q2, E2, &prev[M][lo + 1..=end], &prev[D2][lo + 1..=end], &mut d2_cur[lo..end], flags, 1 << 6);
 
-            // Insertion (from row i, col j-1 -> cur band index c-1)
-            if j > 0 && c > 0 {
-                let from_m1 = m_cur[c - 1] - Q1 - E1;
-                let from_i1 = i1_cur[c - 1] - E1;
-                if from_i1 >= from_m1 {
-                    i1_cur[c] = from_i1;
-                    flags |= 1 << 3;
-                } else {
-                    i1_cur[c] = from_m1;
-                }
-
-                let from_m2 = m_cur[c - 1] - Q2 - E2;
-                let from_i2 = i2_cur[c - 1] - E2;
-                if from_i2 >= from_m2 {
-                    i2_cur[c] = from_i2;
-                    flags |= 1 << 5;
-                } else {
-                    i2_cur[c] = from_m2;
-                }
+        let skip = (j_min == 0) as usize; // no query base to match
+        let from = lo + skip;
+        let prev_rows = [M, I1, D1, I2, D2].map(|s| &prev[s][from..end]);
+        let bases = &alt_seq[j_min + skip - 1..];
+        for (c, ((out, f), &b)) in m_cur[from..end].iter_mut().zip(&mut flags[skip..]).zip(bases).enumerate() {
+            let (mut best, mut src) = (prev_rows[0][c], 0);
+            for s in 1..5 {
+                let v = prev_rows[s][c];
+                src = if v > best { s as i32 } else { src };
+                best = best.max(v);
             }
-
-            // Match/Mismatch (from row i-1, col j-1 -> prev band index c)
-            if j > 0 {
-                let sub = if rb == alt_seq[j - 1] { MATCH } else { MISMATCH };
-                let mut best = m_prev[c];
-                let mut src = 0u8;
-                if i1_prev[c] > best {
-                    best = i1_prev[c];
-                    src = 1;
-                }
-                if d1_prev[c] > best {
-                    best = d1_prev[c];
-                    src = 2;
-                }
-                if i2_prev[c] > best {
-                    best = i2_prev[c];
-                    src = 3;
-                }
-                if d2_prev[c] > best {
-                    best = d2_prev[c];
-                    src = 4;
-                }
-                m_cur[c] = best + sub;
-                flags |= src;
-            }
-
-            tb[row_off + c] = flags;
+            *out = best + if rb == b { MATCH } else { MISMATCH };
+            *f |= src;
         }
 
-        std::mem::swap(&mut m_prev, &mut m_cur);
-        std::mem::swap(&mut i1_prev, &mut i1_cur);
-        std::mem::swap(&mut d1_prev, &mut d1_cur);
-        std::mem::swap(&mut i2_prev, &mut i2_cur);
-        std::mem::swap(&mut d2_prev, &mut d2_cur);
+        // Insertions run along the row
+        for c in from.max(1)..end {
+            let (m, i1, i2) = (m_cur[c - 1], i1_cur[c - 1] - E1, i2_cur[c - 1] - E2);
+            let (open1, open2) = (m - Q1 - E1, m - Q2 - E2);
+            i1_cur[c] = i1.max(open1);
+            i2_cur[c] = i2.max(open2);
+            flags[c - lo] |= ((i1 >= open1) as i32) << 3 | ((i2 >= open2) as i32) << 5;
+        }
+        for (t, &f) in tb[i * cols + lo..].iter_mut().zip(flags.iter()) {
+            *t = f as u8;
+        }
+        std::mem::swap(&mut prev, &mut cur);
     }
 
     // Backtrack from (n, m)
     let c_end = j_to_c(n, m)?;
     let mut state = 0u8;
-    let mut best = m_prev[c_end];
-    if i1_prev[c_end] > best {
-        best = i1_prev[c_end];
-        state = 1;
-    }
-    if d1_prev[c_end] > best {
-        best = d1_prev[c_end];
-        state = 2;
-    }
-    if i2_prev[c_end] > best {
-        best = i2_prev[c_end];
-        state = 3;
-    }
-    if d2_prev[c_end] > best {
-        state = 4;
+    for s in 1..5 {
+        if prev[s][c_end] > prev[state as usize][c_end] {
+            state = s as u8;
+        }
     }
 
     let mut ops_rev: Vec<CigarOp> = Vec::new();
@@ -1131,6 +1112,9 @@ pub(crate) fn extract_svs_from_haplotype(
             hap_range: pref + a.start..pref + a.end,
         }
     };
+    if !may_hold_sv_gap(ref_mid, alt_mid) {
+        return out;
+    }
     // Simple exact indel fast path
     if ref_mid.is_empty() || alt_mid.is_empty() {
         if ref_mid.len().max(alt_mid.len()) >= MIN_SV_LEN && base_off > 0 {
@@ -1732,7 +1716,7 @@ fn has_repeat_kmers(seq: &[u8], k: usize) -> bool {
     let spec = KmerSpec::new(k);
     let mut seen: FxHashSet<Kmer> = FxHashSet::default();
     seen.reserve(seq.len());
-    for (_, km) in extract_kmers_with_pos(seq, &spec) {
+    for (_, km) in kmers_with_pos(seq, &spec) {
         if !seen.insert(km) {
             return true;
         }
@@ -1983,11 +1967,46 @@ mod tests {
     }
 
     #[test]
+    fn test_sv_gap_bound_agrees_with_alignment() {
+        let mut skipped = 0;
+        for seed in 0..300u64 {
+            // A tandem repeat with a few substitutions, against itself with a small and maybe a large edit
+            let mut a = [pseudo_dna(60, seed), pseudo_dna(17, seed + 1).repeat(12), pseudo_dna(60, seed + 2)].concat();
+            let at = |n: u64, len: usize| (pseudo_dna(4, seed * 31 + n).iter().fold(0, |h, &b| h * 7 + b as usize)) % len;
+            for n in 0..4 {
+                let i = at(n, a.len());
+                a[i] = b'A';
+            }
+            let mut b = a.clone();
+            for n in 0..seed % 25 {
+                let i = at(10 + n, b.len());
+                b[i] = b'C';
+            }
+            let i = at(5, 200);
+            b.drain(i..i + at(6, 20));
+            if seed % 3 == 0 {
+                let i = at(7, 200);
+                b.splice(i..i, pseudo_dna(20 + at(8, 25), seed + 3));
+            }
+            for (x, y) in [(&a, &b), (&b, &a)] {
+                if !may_hold_sv_gap(x, y) {
+                    skipped += 1;
+                    let ops = align_two_piece_gotoh(x, y).unwrap();
+                    let ins: usize = ops.iter().map(|o| if let CigarOp::Ins(l) = o { *l } else { 0 }).sum();
+                    let del: usize = ops.iter().map(|o| if let CigarOp::Del(l) = o { *l } else { 0 }).sum();
+                    assert!(ins.max(del) < MIN_SV_LEN, "seed {seed}: {ins} {del}");
+                }
+            }
+        }
+        assert!((100..500).contains(&skipped), "{skipped}");
+    }
+
+    #[test]
     fn test_kmer_push_right_left_inverse() {
         let dna = pseudo_dna(200, 42);
         for k in [31usize, 45, 63, 75, 85] {
             let spec = KmerSpec::new(k);
-            let kms = extract_kmers_with_pos(&dna, &spec);
+            let kms: Vec<_> = kmers_with_pos(&dna, &spec).collect();
             assert_eq!(kms.len(), dna.len() - k + 1);
             for w in kms.windows(2) {
                 let first_base = base_to_2bit(dna[w[0].0]).unwrap();

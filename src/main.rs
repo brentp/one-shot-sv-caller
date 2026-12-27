@@ -11,18 +11,18 @@ mod vcf;
 
 use crate::cluster::{
     call_contig_candidates, cluster_pairs_and_merge, cluster_splits,
-    prefer_recruited_insertions, reconstruct_templated_insertions, SvCandidate,
+    prefer_recruited_insertions, reconstruct_templated_insertions,
 };
-use crate::evidence::{extract_chunk_evidence, DiscPair, SplitEv};
+use crate::evidence::{extract_evidence, read_margin, ChunkEvidence};
 use crate::filter::filter_and_genotype;
-use crate::hts::{BamReader, FastaReader};
-use crate::insertion::{call_insertions, find_loci, Locus};
+use crate::hts::{parallel, BamReader, FastaReader};
+use crate::insertion::{call_insertions, find_loci};
 use crate::stats::SampleProfile;
 use crate::vcf::write_vcf;
 use std::collections::HashMap;
 use std::env;
+use std::ops::Range;
 use std::sync::Mutex;
-use std::thread;
 use std::time::Instant;
 
 struct Config {
@@ -186,99 +186,66 @@ fn main() {
         profile.read_len, profile.mean_depth, profile.isize_median, profile.isize_sd, profile.isize_max
     );
 
-    // Split target regions into chunks (~25Mb each) for bounded memory and parallelism
-    let chunk_size = 25_000_000i64;
-    let mut chunks: Vec<(i32, i64, i64)> = Vec::new();
+    // Candidates are clustered in chunks of 25 Mb to bound memory. Threads share the work in smaller
+    // tiles, and the one that finishes a chunk's last tile clusters it.
+    const CHUNK: i64 = 25_000_000;
+    const TILE: i64 = 2_500_000;
+    let margin = read_margin(&profile);
+    let mut chunks: Vec<(i32, Range<i64>, usize)> = Vec::new();
+    let mut tiles: Vec<(usize, Range<i64>)> = Vec::new();
     for &(tid, s, e) in &target_regions {
-        let mut cur = s;
-        while cur < e {
-            let nxt = (cur + chunk_size).min(e);
-            chunks.push((tid, cur, nxt));
-            cur = nxt;
+        for beg in (s..e).step_by(CHUNK as usize) {
+            let end = (beg + CHUNK).min(e);
+            let (lo, hi) = ((beg - margin).max(0), end + margin);
+            let before = tiles.len();
+            tiles.extend((lo..hi).step_by(TILE as usize).map(|t| (chunks.len(), t..(t + TILE).min(hi))));
+            chunks.push((tid, beg..end, tiles.len() - before));
         }
     }
+    let scanned: Vec<Mutex<Vec<ChunkEvidence>>> = chunks.iter().map(|_| Mutex::default()).collect();
+    let called = Mutex::new(Vec::new());
+    parallel(tiles.len(), cfg.threads, &cfg.bam, &cfg.ref_fa, false, |i, reader, fasta| {
+        let (chunk, range) = &tiles[i];
+        let (tid, span, n_tiles) = &chunks[*chunk];
+        let chrom = &contigs[*tid as usize].0;
+        let ev = extract_evidence(
+            reader, *tid, chrom, range.clone(), span.clone(), fasta, &profile, &name_to_tid, &valid_tids,
+        )?;
+        let mut parts = {
+            let mut parts = scanned[*chunk].lock().unwrap();
+            parts.push(ev);
+            if parts.len() < *n_tiles {
+                return Ok(());
+            }
+            std::mem::take(&mut *parts)
+        };
+        parts.sort_by_key(|p| p.depth_start);
+        let mut ev = parts.into_iter().reduce(|mut a, b| { a.append(b); a }).unwrap_or_default();
 
-    // Extract evidence & perform intra-contig calling in parallel across chunks.
-    // Note: intra-contig splits/pairs spanning chunk boundaries within the same contig are collected
-    // per contig by keeping cross-chunk pairs/splits if pos2 falls outside the chunk.
-    let next_idx = Mutex::new(0usize);
-    let results: Mutex<(Vec<SvCandidate>, Vec<SplitEv>, Vec<DiscPair>, Vec<Locus>)> =
-        Mutex::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        // Inter-chromosomal and cross-chunk splits and pairs are clustered together at the end
+        let inside = |a: i64, b: i64| span.contains(&a) && span.contains(&b);
+        let (keep, mut splits) = ev.intra_splits.into_iter().partition(|s| inside(s.pos1, s.pos2));
+        let (keep_pairs, mut pairs) = ev.intra_pairs.into_iter().partition(|p| inside(p.pos1, p.pos2));
+        (ev.intra_splits, ev.intra_pairs) = (keep, keep_pairs);
+        splits.append(&mut ev.inter_splits);
+        pairs.append(&mut ev.inter_pairs);
+        let loci = find_loci(*tid, &ev, &profile);
+        let cands = call_contig_candidates(ev, *tid, chrom, fasta, &profile);
+        called.lock().unwrap().push((*chunk, cands, splits, pairs, loci));
+        Ok(())
+    })
+    .expect("evidence extraction failed");
 
-    thread::scope(|scope| {
-        for _ in 0..cfg.threads.min(chunks.len().max(1)) {
-            scope.spawn(|| {
-                let fasta = FastaReader::open(&cfg.ref_fa).expect("open fasta");
-                let mut local_loci = Vec::new();
-                let mut local_cands = Vec::new();
-                let mut local_global_splits = Vec::new();
-                let mut local_global_pairs = Vec::new();
-
-                loop {
-                    let idx = {
-                        let mut g = next_idx.lock().unwrap();
-                        let cur = *g;
-                        if cur >= chunks.len() {
-                            break;
-                        }
-                        *g += 1;
-                        cur
-                    };
-                    let (tid, beg, end) = chunks[idx];
-                    let chrom = &contigs[tid as usize].0;
-                    let mut ev = extract_chunk_evidence(
-                        &cfg.bam,
-                        &cfg.ref_fa,
-                        tid,
-                        chrom,
-                        beg,
-                        end,
-                        &fasta,
-                        &profile,
-                        &name_to_tid,
-                        &valid_tids,
-                    )
-                    .expect("chunk extraction failed");
-
-                    // Move inter-chromosomal AND cross-chunk intra-chromosomal splits/pairs to global pool
-                    local_global_splits.append(&mut ev.inter_splits);
-                    local_global_pairs.append(&mut ev.inter_pairs);
-
-                    let mut keep_splits = Vec::with_capacity(ev.intra_splits.len());
-                    for s in ev.intra_splits.drain(..) {
-                        if s.pos1 < beg || s.pos1 >= end || s.pos2 < beg || s.pos2 >= end {
-                            local_global_splits.push(s);
-                        } else {
-                            keep_splits.push(s);
-                        }
-                    }
-                    ev.intra_splits = keep_splits;
-
-                    let mut keep_pairs = Vec::with_capacity(ev.intra_pairs.len());
-                    for p in ev.intra_pairs.drain(..) {
-                        if p.pos1 < beg || p.pos1 >= end || p.pos2 < beg || p.pos2 >= end {
-                            local_global_pairs.push(p);
-                        } else {
-                            keep_pairs.push(p);
-                        }
-                    }
-                    ev.intra_pairs = keep_pairs;
-
-                    local_loci.append(&mut find_loci(tid, &ev, &profile));
-                    let mut chunk_cands = call_contig_candidates(ev, tid, chrom, &fasta, &profile);
-                    local_cands.append(&mut chunk_cands);
-                }
-
-                let mut g = results.lock().unwrap();
-                g.0.append(&mut local_cands);
-                g.1.append(&mut local_global_splits);
-                g.2.append(&mut local_global_pairs);
-                g.3.append(&mut local_loci);
-            });
-        }
-    });
-
-    let (mut all_cands, mut global_splits, mut global_pairs, loci) = results.into_inner().unwrap();
+    // In genome order, whichever thread was first
+    let mut called = called.into_inner().unwrap();
+    called.sort_by_key(|c| c.0);
+    let (mut all_cands, mut global_splits, mut global_pairs, mut loci) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (_, mut cands, mut splits, mut pairs, mut l) in called {
+        all_cands.append(&mut cands);
+        global_splits.append(&mut splits);
+        global_pairs.append(&mut pairs);
+        loci.append(&mut l);
+    }
     eprintln!(
         "[ossv] Extracted {} intra-chunk candidates, {} global splits, {} global pairs ({:.1}s)",
         all_cands.len(),
@@ -315,6 +282,7 @@ fn main() {
         &contigs,
         &fasta,
         &profile,
+        cfg.threads,
     )
     .expect("filtering failed");
     prefer_recruited_insertions(&mut all_cands);

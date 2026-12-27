@@ -1,13 +1,14 @@
 use crate::cluster::{SvCandidate, SvType};
 use crate::evidence::Dir;
 use crate::hts::{
-    BamReader, FastaReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FPAIRED, BAM_FPROPER_PAIR,
+    parallel, ref_length, BamReader, FastaReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FPAIRED, BAM_FPROPER_PAIR,
     BAM_FQCFAIL, BAM_FREAD1, BAM_FREVERSE, BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP,
     CIGAR_D, CIGAR_EQ, CIGAR_I, CIGAR_M, CIGAR_N, CIGAR_S, CIGAR_X,
 };
 use crate::repeat_asm::MIN_CALL_PROB;
 use crate::stats::SampleProfile;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// Support criterion combining exact (SR/CIGAR/CLIP) and PE counts using unique fragments.
 pub fn has_sufficient_support(cand: &SvCandidate, profile: &SampleProfile) -> bool {
@@ -207,49 +208,58 @@ pub fn seq_repeat_metrics(seq: &[u8]) -> (f32, f32) {
     (k4, best_sim)
 }
 
-/// Probe local depth, ref-spanning reads, low-MAPQ/XA fractions, inter-chromosomal mate
-/// dispersion, and supporting fragment hits at breakend `(tid, pos, dir)`.
-fn probe_breakend(
-    reader: &mut BamReader,
+/// Collects the statistics of the breakend `(tid, pos)` from the reads that overlap `start..end`.
+struct Probe<'a> {
+    /// Twice the candidate's index, plus one for its second breakend.
+    id: usize,
     tid: i32,
     pos: i64,
-    dir: Dir,
     partner_tid: i32,
-    track_frags: Option<&[u64]>,
-    wide_pe: bool,
-    profile: &SampleProfile,
-) -> Result<BreakendProbe, String> {
-    let mut out = BreakendProbe::default();
-    let probe_span = if wide_pe {
-        (profile.isize_max + 200).clamp(700, 1400)
-    } else {
-        150
-    };
-    let (seek_s, seek_e) = if wide_pe {
-        match dir {
-            Dir::Plus => ((pos - probe_span).max(0), pos + 150),
-            Dir::Minus => ((pos - 150).max(0), pos + probe_span),
+    track_frags: Option<&'a [u64]>,
+    start: i64,
+    end: i64,
+    win_low_mq: usize,
+    win_xa: usize,
+    inter_tids: Vec<i32>,
+    out: BreakendProbe,
+    /// Depth is so high that the candidate fails whatever follows.
+    full: bool,
+}
+
+impl<'a> Probe<'a> {
+    fn new(id: usize, tid: i32, pos: i64, dir: Dir, partner_tid: i32, track_frags: Option<&'a [u64]>, wide_pe: bool, profile: &SampleProfile) -> Self {
+        let wide = (profile.isize_max + 200).clamp(700, 1400);
+        let (before, after) = match dir {
+            Dir::Plus if wide_pe => (wide, 150),
+            Dir::Minus if wide_pe => (150, wide),
+            _ => (150, 150),
+        };
+        Self {
+            id,
+            tid,
+            pos,
+            partner_tid,
+            track_frags,
+            start: (pos - before).max(0),
+            end: pos + after,
+            win_low_mq: 0,
+            win_xa: 0,
+            inter_tids: Vec::new(),
+            out: BreakendProbe::default(),
+            full: false,
         }
-    } else {
-        ((pos - 150).max(0), pos + 150)
-    };
+    }
 
-    reader.seek_coords(tid, seek_s, seek_e)?;
-    let skip_flags = BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP | BAM_FSUPPLEMENTARY;
-    let max_dp = profile.max_local_depth();
-    let rlen = profile.read_len.max(50) as f64;
-    let win_scale = rlen / (200.0 + rlen);
-    let win_cap = ((max_dp / win_scale) * 1.5).max(300.0) as usize;
+    /// Share of the reads overlapping the ±100bp window that cover any one position.
+    fn window_scale(profile: &SampleProfile) -> f64 {
+        let rlen = profile.read_len.max(50) as f64;
+        rlen / (200.0 + rlen)
+    }
 
-    let mut win_low_mq = 0usize;
-    let mut win_xa = 0usize;
-    let mut inter_tids: Vec<i32> = Vec::new();
-
-    while reader.next_record()? {
+    /// Count the current record of `reader`, a mapped primary read.
+    fn add(&mut self, reader: &BamReader, profile: &SampleProfile) {
+        let (pos, out) = (self.pos, &mut self.out);
         let flag = reader.flag();
-        if (flag & skip_flags) != 0 {
-            continue;
-        }
         let rstart = reader.pos();
         let mapq = reader.mapq();
         let cigar = reader.cigar();
@@ -304,11 +314,11 @@ fn probe_breakend(
         if rend > pos - 100 && rstart <= pos + 100 {
             out.win_reads += 1;
             if mapq < 20 {
-                win_low_mq += 1;
+                self.win_low_mq += 1;
             }
             let has_xa = *xa_cached.get_or_insert_with(|| reader.aux_str(b"XA").is_some());
             if has_xa {
-                win_xa += 1;
+                self.win_xa += 1;
             }
         }
 
@@ -320,19 +330,19 @@ fn probe_breakend(
             && mapq >= 15
         {
             let mtid = reader.mtid();
-            if mtid >= 0 && mtid != tid {
+            if mtid >= 0 && mtid != self.tid {
                 out.inter_total += 1;
-                if mtid == partner_tid {
+                if mtid == self.partner_tid {
                     out.inter_to_partner += 1;
                 }
-                if !inter_tids.contains(&mtid) {
-                    inter_tids.push(mtid);
+                if !self.inter_tids.contains(&mtid) {
+                    self.inter_tids.push(mtid);
                 }
             }
         }
 
         // 4. Exact supporting-fragment mate verification
-        if let Some(frags) = track_frags {
+        if let Some(frags) = self.track_frags {
             let qh = reader.qname_hash();
             if frags.binary_search(&qh).is_ok() {
                 let has_xa = *xa_cached.get_or_insert_with(|| reader.aux_str(b"XA").is_some());
@@ -340,19 +350,54 @@ fn probe_breakend(
                 out.frag_hits.push((qh, is_r1, mapq, has_xa));
             }
         }
-
-        if out.win_reads > win_cap {
-            break;
+        if out.win_reads > ((profile.max_local_depth() / Self::window_scale(profile)) * 1.5).max(300.0) as usize {
+            self.full = true;
         }
     }
 
-    out.win_dp = out.win_reads as f64 * win_scale;
-    if out.win_reads > 0 {
-        out.low_mapq_frac = win_low_mq as f32 / out.win_reads as f32;
-        out.xa_frac = win_xa as f32 / out.win_reads as f32;
+    fn finish(self, profile: &SampleProfile) -> BreakendProbe {
+        let mut out = self.out;
+        out.win_dp = out.win_reads as f64 * Self::window_scale(profile);
+        if out.win_reads > 0 {
+            out.low_mapq_frac = self.win_low_mq as f32 / out.win_reads as f32;
+            out.xa_frac = self.win_xa as f32 / out.win_reads as f32;
+        }
+        out.inter_chroms = self.inter_tids.len();
+        out
     }
-    out.inter_chroms = inter_tids.len();
-    Ok(out)
+}
+
+/// Run probes of one contig, sorted by `start`, reading what they share once.
+fn run_probes(reader: &mut BamReader, probes: &mut [Probe], profile: &SampleProfile) -> Result<(), String> {
+    const SKIP: u16 = BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP | BAM_FSUPPLEMENTARY;
+    const MIN_JUMP: i64 = 1000;
+    let end = probes.iter().map(|p| p.end).max().unwrap_or(0);
+    let (mut first, mut seen) = (0, -1); // probes before `first` are done, as are reads up to `seen`
+    reader.seek_coords(probes[0].tid, probes[0].start, end)?;
+    while first < probes.len() && reader.next_record()? {
+        let pos = reader.pos();
+        if pos <= seen {
+            continue;
+        }
+        if (reader.flag() & SKIP) == 0 {
+            let ref_end = pos + ref_length(reader.cigar()).max(1);
+            for p in probes[first..].iter_mut().take_while(|p| p.start < ref_end) {
+                if !p.full && pos < p.end {
+                    p.add(reader, profile);
+                }
+            }
+        }
+        let full = probes[first].full;
+        while probes.get(first).is_some_and(|p| p.full || p.end <= pos) {
+            first += 1;
+        }
+        // Jump over the rest of a pileup
+        if let Some(p) = probes.get(first).filter(|p| full && p.start > pos + MIN_JUMP) {
+            seen = pos;
+            reader.seek_coords(p.tid, p.start, end)?;
+        }
+    }
+    Ok(())
 }
 
 /// Count unique normal fragments supporting candidate `cand` inside a matched normal BAM.
@@ -586,7 +631,7 @@ fn check_del_dup_filter(
     None
 }
 
-/// Filter and genotype candidates in-place (single-threaded indexed BAM queries).
+/// Filter and genotype candidates in-place.
 pub fn filter_and_genotype(
     cands: &mut [SvCandidate],
     bam_path: &str,
@@ -595,30 +640,12 @@ pub fn filter_and_genotype(
     contigs: &[(String, i64)],
     fasta: &FastaReader,
     profile: &SampleProfile,
+    threads: usize,
 ) -> Result<(), String> {
-    let mut reader = BamReader::open(bam_path, ref_path, 2)?;
-    let (mut normal_reader, normal_tid_map) = match normal_path {
-        Some(p) => {
-            let nr = BamReader::open(p, ref_path, 2)?;
-            let mut name_to_ntid: HashMap<String, i32> = HashMap::new();
-            for ntid in 0..nr.n_targets() as i32 {
-                if let Some(name) = nr.target_name(ntid) {
-                    name_to_ntid.insert(name, ntid);
-                }
-            }
-            let map: Vec<Option<i32>> = contigs
-                .iter()
-                .map(|(name, _)| name_to_ntid.get(name).copied())
-                .collect();
-            (Some(nr), map)
-        }
-        None => (None, Vec::new()),
-    };
-
     let min_sr = profile.min_sr_support();
     let min_pe_only = profile.min_pe_only_support();
     let max_dp = profile.max_local_depth();
-    let is_somatic = normal_reader.is_some();
+    let is_somatic = normal_path.is_some();
     let has_pe_lib = profile.isize_median > 1.5 * profile.read_len as f64;
 
     // Identify reciprocal inversion breakends (++ paired with -- at the same locus)
@@ -644,6 +671,8 @@ pub fn filter_and_genotype(
         }
     }
 
+    // Candidates that pass the checks on their own evidence are looked up in the alignments
+    let mut probed: Vec<(usize, bool)> = Vec::new(); // with whether both sides are needed
     for (idx, c) in cands.iter_mut().enumerate() {
         // Alleles from repeat assembly are already genotyped against all local fragments
         if let Some(r) = &c.repeat {
@@ -730,38 +759,33 @@ pub fn filter_and_genotype(
         let need_two_sides = matches!(c.svtype, SvType::Bnd | SvType::Inv)
             || (matches!(c.svtype, SvType::Del | SvType::Dup)
                 && ((c.pos2 - c.pos1).abs() > 300 || c.pe_count > 0));
+        probed.push((idx, need_two_sides));
+    }
+
+    let mut probes: Vec<Probe> = Vec::new();
+    for &(idx, two_sides) in &probed {
+        let c = &cands[idx];
         let track_pe = c.pe_count > 0
             && (matches!(c.svtype, SvType::Bnd | SvType::Inv) || c.exact_support() == 0);
-        let frag_slice = if track_pe && !c.frags.is_empty() {
-            Some(c.frags.as_slice())
-        } else {
-            None
-        };
+        let frags = (track_pe && !c.frags.is_empty()).then_some(c.frags.as_slice());
+        probes.push(Probe::new(2 * idx, c.tid1, c.pos1, c.dir1, c.tid2, frags, track_pe, profile));
+        if two_sides {
+            probes.push(Probe::new(2 * idx + 1, c.tid2, c.pos2, c.dir2, c.tid1, frags, track_pe, profile));
+        }
+    }
+    probes.sort_by_key(|p| (p.tid, p.start));
+    let groups: Vec<Mutex<&mut [Probe]>> =
+        probes.chunk_by_mut(|a, b| profile.read_on((a.tid, a.end), (b.tid, b.start))).map(Mutex::new).collect();
+    parallel(groups.len(), threads, bam_path, ref_path, false, |i, reader, _| {
+        run_probes(reader, &mut groups[i].lock().unwrap(), profile)
+    })?;
+    drop(groups);
+    let mut found: HashMap<usize, BreakendProbe> =
+        probes.into_iter().map(|p| (p.id, p.finish(profile))).collect();
 
-        let p1 = probe_breakend(
-            &mut reader,
-            c.tid1,
-            c.pos1,
-            c.dir1,
-            c.tid2,
-            frag_slice,
-            track_pe,
-            profile,
-        )?;
-        let p2 = if need_two_sides {
-            Some(probe_breakend(
-                &mut reader,
-                c.tid2,
-                c.pos2,
-                c.dir2,
-                c.tid1,
-                frag_slice,
-                track_pe,
-                profile,
-            )?)
-        } else {
-            None
-        };
+    for (idx, _) in probed {
+        let c = &mut cands[idx];
+        let (p1, p2) = (found.remove(&(2 * idx)).expect("probed"), found.remove(&(2 * idx + 1)));
 
         c.local_dp = p1.dp;
         let effective_ref = if c.asm_validated {
@@ -851,17 +875,21 @@ pub fn filter_and_genotype(
             "0/1"
         });
 
-        if let Some(ref mut nr) = normal_reader {
-            let ns = count_normal_support(nr, c, contigs, &normal_tid_map, profile)?;
-            if ns >= 2 {
-                c.filter = "GERMLINE";
-                continue;
-            }
-        }
-
         c.filter = "PASS";
     }
-    Ok(())
+
+    let Some(normal) = normal_path else { return Ok(()) };
+    let reader = BamReader::open(normal, ref_path, 1)?;
+    let tid_map: Vec<Option<i32>> = contigs.iter().map(|(name, _)| reader.name2tid(name)).collect();
+    let passing: Vec<Mutex<&mut SvCandidate>> =
+        cands.iter_mut().filter(|c| c.filter == "PASS" && c.repeat.is_none()).map(Mutex::new).collect();
+    parallel(passing.len(), threads, normal, ref_path, false, |i, reader, _| {
+        let mut c = passing[i].lock().unwrap();
+        if count_normal_support(reader, &c, contigs, &tid_map, profile)? >= 2 {
+            c.filter = "GERMLINE";
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

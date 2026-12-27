@@ -25,6 +25,7 @@ OssvBam *ossv_bam_open(const char *path, const char *ref_path, int threads) {
     if (threads > 1) {
         hts_set_threads(b->fp, threads);
     }
+    if (b->fp->format.format == cram) hts_set_opt(b->fp, CRAM_OPT_DECODE_MD, 0);
     b->hdr = sam_hdr_read(b->fp);
     if (!b->hdr) { hts_close(b->fp); free(b); return NULL; }
     b->idx = sam_index_load(b->fp, path);
@@ -32,12 +33,18 @@ OssvBam *ossv_bam_open(const char *path, const char *ref_path, int threads) {
     return b;
 }
 
-/* Skip decoding auxiliary tags (CRAM only; a no-op for BAM). */
-void ossv_bam_skip_aux(OssvBam *b) {
+/* Decode no auxiliary tags and leave the reference checksum to the readers that scan whole ranges
+ * (CRAM only; a no-op for BAM). */
+void ossv_bam_fast_seeks(OssvBam *b) {
     if (b->fp->format.format != cram) return;
     hts_set_opt(b->fp, CRAM_OPT_REQUIRED_FIELDS,
                 SAM_QNAME | SAM_FLAG | SAM_RNAME | SAM_POS | SAM_MAPQ | SAM_CIGAR | SAM_RNEXT | SAM_PNEXT | SAM_SEQ | SAM_QUAL);
-    hts_set_opt(b->fp, CRAM_OPT_DECODE_MD, 0);
+    hts_set_opt(b->fp, CRAM_OPT_IGNORE_MD5, 1);
+}
+
+/* Seeks land on the first read of a 16 kb window of a BAM index, but on any slice of a CRAM file. */
+int64_t ossv_bam_seek_window(const OssvBam *b) {
+    return b->fp->format.format == cram ? 1 : 1 << 14;
 }
 
 void ossv_bam_close(OssvBam *b) {

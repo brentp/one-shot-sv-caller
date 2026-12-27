@@ -5,17 +5,15 @@
 use crate::cluster::{SvCandidate, SvType};
 use crate::evidence::{mask_low_quality, ChunkEvidence};
 use crate::hts::{
-    revcomp, BamReader, FastaReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FQCFAIL, BAM_FREAD1,
+    parallel, revcomp, BamReader, FastaReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FQCFAIL, BAM_FREAD1,
     BAM_FREVERSE, BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP, CIGAR_D, CIGAR_EQ, CIGAR_I, CIGAR_M,
     CIGAR_N, CIGAR_S, CIGAR_X,
 };
-use crate::local_asm::FxHashMap;
+use crate::local_asm::{base_to_2bit, FxHashMap};
 use crate::stats::SampleProfile;
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::thread;
 
 const SEED: usize = 12;
 /// Reference flank that starts each contig; it must reach past any duplicated target site.
@@ -35,6 +33,8 @@ const MAX_CONTIG_ORPHANS: usize = 4000;
 const MAX_ORPHANS: usize = 4_000_000;
 /// Each round adds about one fragment length to either contig.
 const MAX_ROUNDS: usize = 6;
+/// Contigs grow as well at this depth, so of deeper samples only a share of the fragments is recruited.
+const MAX_RECRUIT_DEPTH: f64 = 60.0;
 /// Places searched per locus and round; reads of a common element scatter over hundreds of copies.
 const MAX_WINDOWS: usize = 64;
 
@@ -225,25 +225,18 @@ fn past_homopolymer(pool: &[Vec<u8>], base: u8) -> Vec<(usize, usize)> {
 }
 
 fn complexity(seq: &[u8]) -> usize {
-    let mut seen = [false; 64];
-    for w in seq.windows(3) {
-        if let Some(i) = seed_code(w) {
-            seen[i as usize] = true;
-        }
-    }
-    seen.iter().filter(|&&x| x).count()
+    kmer_codes(seq, 3).fold(0u64, |seen, (_, c)| seen | 1 << c).count_ones() as usize
 }
 
-fn seed_code(w: &[u8]) -> Option<u32> {
-    w.iter().try_fold(0u32, |a, b| {
-        let v = match b {
-            b'A' => 0,
-            b'C' => 1,
-            b'G' => 2,
-            b'T' => 3,
-            _ => return None,
-        };
-        Some(a << 2 | v)
+/// Codes of the k-mers (`k < 16`) of `seq` with their positions, skipping any with another letter than ACGT.
+fn kmer_codes(seq: &[u8], k: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
+    let (mut code, mut run) = (0u32, 0usize);
+    seq.iter().enumerate().filter_map(move |(i, &b)| {
+        match base_to_2bit(b) {
+            Some(c) => (code, run) = ((code << 2 | c as u32) & ((1 << (2 * k)) - 1), run + 1),
+            None => run = 0,
+        }
+        (run >= k).then(|| (i + 1 - k, code))
     })
 }
 
@@ -284,12 +277,12 @@ impl Orphans {
         let mask = (1u64 << (2 * Self::K)) - 1;
         let (mut fwd, mut rev, mut n) = (0u64, 0u64, 0usize);
         seq.iter().filter_map(move |b| {
-            let Some(c) = seed_code(&[*b]) else {
+            let Some(c) = base_to_2bit(*b) else {
                 n = 0;
                 return None;
             };
-            fwd = (fwd << 2 | c as u64) & mask;
-            rev = rev >> 2 | (3 - c as u64) << (2 * (Self::K - 1));
+            fwd = (fwd << 2 | c) & mask;
+            rev = rev >> 2 | (3 - c) << (2 * (Self::K - 1));
             n += 1;
             let h = fwd.min(rev).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
             (n >= Self::K && h & 7 == 0).then_some(h as u32)
@@ -326,10 +319,8 @@ impl SeedIndex {
     fn append(&mut self, seq: &[u8]) {
         let start = self.previous.len();
         self.previous.resize(start + seq.len(), Self::NONE);
-        for (i, w) in seq.windows(SEED).enumerate() {
-            if let Some(c) = seed_code(w) {
-                self.previous[start + i] = self.last.insert(c, (start + i) as u32).unwrap_or(Self::NONE);
-            }
+        for (i, c) in kmer_codes(seq, SEED) {
+            self.previous[start + i] = self.last.insert(c, (start + i) as u32).unwrap_or(Self::NONE);
         }
     }
 
@@ -364,7 +355,7 @@ impl PoolSeeds {
     /// Reads that share a seed with `seq`, in order.
     fn sharing(&self, seq: &[u8]) -> Vec<usize> {
         let mut hit = vec![false; self.reads];
-        let mut codes: Vec<u32> = seq.windows(SEED).filter_map(seed_code).collect();
+        let mut codes: Vec<u32> = kmer_codes(seq, SEED).map(|x| x.1).collect();
         codes.sort_unstable();
         codes.dedup();
         for c in codes {
@@ -391,21 +382,40 @@ impl Placement {
 fn offsets(query: &[u8], idx: &SeedIndex) -> Vec<i64> {
     const MAX_OFFSETS: usize = 16;
     const MAX_HITS: usize = 64;
-    let mut all: Vec<i64> = Vec::new();
-    for (i, w) in query.windows(SEED).enumerate() {
-        if let Some(c) = seed_code(w) {
-            let before = all.len();
-            all.extend(idx.hits(c).take(MAX_HITS + 1).map(|t| t as i64 - i as i64));
-            if all.len() > before + MAX_HITS {
-                all.truncate(before);
+    // Seeds shared by offset, counted from the one that puts the query's end at the target's start
+    let mut shared = vec![0u16; idx.previous.len() + query.len()];
+    let mut found: Vec<usize> = Vec::new();
+    for (i, c) in kmer_codes(query, SEED) {
+        if idx.hits(c).nth(MAX_HITS).is_some() {
+            continue;
+        }
+        for t in idx.hits(c) {
+            let offset = t as usize + query.len() - i;
+            if shared[offset] == 0 {
+                found.push(offset);
             }
+            shared[offset] += 1;
         }
     }
-    all.sort_unstable();
-    let mut runs: Vec<(usize, i64)> = all.chunk_by(|a, b| a == b).map(|g| (g.len(), g[0])).collect();
-    runs.sort_unstable_by(|a, b| b.cmp(a));
-    runs.truncate(MAX_OFFSETS);
-    runs.into_iter().map(|r| r.1).collect()
+    let order = |&o: &usize| Reverse((shared[o], o));
+    if found.len() > MAX_OFFSETS {
+        found.select_nth_unstable_by_key(MAX_OFFSETS, order);
+        found.truncate(MAX_OFFSETS);
+    }
+    found.sort_unstable_by_key(order);
+    found.into_iter().map(|o| o as i64 - query.len() as i64).collect()
+}
+
+/// Matches and mismatches between two sequences, leaving out Ns.
+fn compare(a: &[u8], b: &[u8]) -> (usize, usize) {
+    // Counting short blocks in bytes lets the compiler use whole vector registers
+    a.chunks(128).zip(b.chunks(128)).fold((0, 0), |(m, x), (a, b)| {
+        let (same, both) = a.iter().zip(b).fold((0u8, 0u8), |(same, both), (&p, &q)| {
+            let known = (p != b'N') & (q != b'N');
+            (same + (known & (p == q)) as u8, both + known as u8)
+        });
+        (m + same as usize, x + (both - same) as usize)
+    })
 }
 
 /// Best ungapped placement of `query` on an indexed target, tolerating `max_mm` mismatch fraction.
@@ -425,13 +435,8 @@ fn place(
         if e < s + SEED {
             continue;
         }
-        let (mut m, mut x) = (0, 0);
-        for (a, b) in query[s..e].iter().zip(&target[(s as i64 + d) as usize..]) {
-            if *a != b'N' && *b != b'N' {
-                if a == b { m += 1 } else { x += 1 }
-            }
-        }
-        let p = Placement { diag: d, matches: m, mismatches: x };
+        let (matches, mismatches) = compare(&query[s..e], &target[(s as i64 + d) as usize..]);
+        let p = Placement { diag: d, matches, mismatches };
         match best {
             Some(b) if b.score() >= p.score() => second = second.max(p.score()),
             _ => second = second.max(best.replace(p).map_or(0, |b| b.score())),
@@ -508,7 +513,7 @@ fn extend(
             if counts.len() <= p as usize {
                 counts.resize(p as usize + 1, [0; 4]);
             }
-            if let Some(c) = seed_code(&[*b]) {
+            if let Some(c) = base_to_2bit(*b) {
                 counts[p as usize][c as usize] += w;
             }
         }
@@ -535,8 +540,8 @@ fn extend(
     pool.iter().for_each(|r| seeds.push(r));
     let mut free: Vec<bool> = (0..pool.len()).map(|i| !used.contains(&i)).collect();
     let mut from = 0; // the free reads have been tried on what lies before it
+    let mut cons = consensus(&counts);
     loop {
-        let cons = consensus(&counts);
         let idx = index(&cons[from..]);
         let mut placed: Vec<(usize, Placement)> = seeds
             .sharing(&cons[from..])
@@ -581,6 +586,7 @@ fn extend(
         let longest = placed.iter().map(|(i, _)| pool[*i].len()).max().unwrap_or(0);
         let new_end = cons.len() as i64 - 2 * longest as i64;
         from = later.iter().map(|(_, p)| p.diag).fold(new_end, i64::min).max(0) as usize;
+        let changed = placed.iter().map(|(_, p)| p.diag.max(0) as usize).min().unwrap_or(0);
         for (i, p) in placed {
             add(&mut counts, &pool[i], p.diag, 1);
             if i < recruited.len() {
@@ -588,6 +594,8 @@ fn extend(
             }
             free[i] = false;
         }
+        cons.truncate(changed);
+        cons.extend(consensus(&counts[changed..]));
     }
 }
 
@@ -679,6 +687,10 @@ struct Walk {
     bin: i64,
     n: usize,
     max: usize,
+    /// Distance between the places a seek can decode from, and the reads passed since the last one.
+    window: i64,
+    passed: usize,
+    max_passed: usize,
 }
 
 impl Walk {
@@ -691,16 +703,46 @@ impl Walk {
         end: i64,
         profile: &SampleProfile,
     ) -> Result<Self, String> {
-        reader.seek_coords(tid, from.max(0), end)?;
-        let max = 10.0 * profile.mean_depth.max(10.0) * Self::BIN as f64 / profile.read_len as f64;
-        Ok(Walk { tid, from, end, bin: -1, n: 0, max: max as usize })
+        let reads = |span: i64| profile.mean_depth.max(10.0) * span as f64 / profile.read_len as f64;
+        let window = reader.seek_window();
+        let mut walk = Walk {
+            tid,
+            from: from.max(0),
+            end,
+            bin: -1,
+            n: 0,
+            max: (10.0 * reads(Self::BIN)) as usize,
+            window,
+            passed: 0,
+            max_passed: if window > 1 { (10.0 * reads(window)) as usize } else { usize::MAX },
+        };
+        walk.seek(reader)?;
+        Ok(walk)
+    }
+
+    /// Start over from the window of `from`, so that all reads that have to be decoded are seen.
+    fn seek(&mut self, reader: &mut BamReader) -> Result<(), String> {
+        self.passed = 0;
+        reader.seek_coords(self.tid, self.from / self.window * self.window, self.end)
     }
 
     /// Step to the next primary record and return its position.
     fn next(&mut self, reader: &mut BamReader) -> Result<Option<i64>, String> {
         while reader.next_record()? {
             let pos = reader.pos();
-            if pos < self.from || reader.flag() & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY) != 0 {
+            if pos < self.from {
+                self.passed += 1;
+                if self.passed > self.max_passed {
+                    // Too deep to be worth finding the way through
+                    self.from = (self.from / self.window + 1) * self.window;
+                    if self.from >= self.end {
+                        break;
+                    }
+                    self.seek(reader)?;
+                }
+                continue;
+            }
+            if reader.flag() & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY) != 0 {
                 continue;
             }
             if pos / Self::BIN != self.bin {
@@ -714,7 +756,9 @@ impl Walk {
             if self.from >= self.end {
                 break;
             }
-            reader.seek_coords(self.tid, self.from, self.end)?;
+            if self.from / self.window > pos / self.window {
+                self.seek(reader)?;
+            }
         }
         Ok(None)
     }
@@ -748,6 +792,10 @@ fn fetch_group(
     Ok(())
 }
 
+fn recruit_depth(profile: &SampleProfile) -> f64 {
+    profile.mean_depth.min(MAX_RECRUIT_DEPTH)
+}
+
 /// Search one run of nearby windows for reads that overlap a contig's end and do not belong where they
 /// are mapped: those with a poor alignment there, or whose mate is missing from the neighbourhood.
 fn search_group(
@@ -762,10 +810,11 @@ fn search_group(
     let reach = 2 * profile.read_len;
     let end = group[group.len() - 1].1 + reach;
     let mut walk = Walk::new(reader, group[0].0, group[0].1 - reach, end, profile)?;
+    let share = recruit_depth(profile) / profile.mean_depth;
     let mut seq = Vec::new();
     while let Some(pos) = walk.next(reader)? {
         let flag = reader.flag();
-        if flag & (BAM_FQCFAIL | BAM_FDUP) != 0 {
+        if flag & (BAM_FQCFAIL | BAM_FDUP) != 0 || (reader.qname_hash() >> 32) as f64 >= share * (1u64 << 32) as f64 {
             continue;
         }
         let here = &group[group.partition_point(|w| w.1 < pos - reach)..];
@@ -1085,7 +1134,7 @@ fn resolve(
     let assembled = left.len() + right.len() - 2 * FLANK;
     // Satellites recruit far more reads than the contigs and the fragments beyond them can hold
     let span = (assembled as i64 + 2 * profile.isize_max) as f64;
-    let room = 2.0 * profile.mean_depth * span / profile.read_len as f64;
+    let room = 2.0 * recruit_depth(profile) * span / profile.read_len as f64;
     if closed && call.is_some()
         || !(profile.read_len as usize..MAX_CONTIG).contains(&assembled)
         || locus.pool.len() as f64 > room
@@ -1192,33 +1241,6 @@ fn check(
     }))
 }
 
-/// Run `work` on items `0..n` from several threads, each with its own readers.
-fn parallel(
-    n: usize,
-    threads: usize,
-    bam: &str,
-    ref_fa: &str,
-    work: impl Fn(usize, &mut BamReader, &FastaReader) -> Result<(), String> + Sync,
-) -> Result<(), String> {
-    let next = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        let run = || {
-            let mut reader = BamReader::open(bam, ref_fa, 1)?;
-            reader.skip_aux();
-            let fasta = FastaReader::open(ref_fa)?;
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    return Ok(());
-                }
-                work(i, &mut reader, &fasta)?;
-            }
-        };
-        let handles: Vec<_> = (0..threads.min(n)).map(|_| scope.spawn(run)).collect();
-        handles.into_iter().try_for_each(|h| h.join().expect("insertion worker panicked"))
-    })
-}
-
 /// Resolve all candidate loci of the run. Mates are fetched in one pass over the alignment file in
 /// coordinate order, so that each part of it is decoded at most once however many loci point there.
 pub fn call_insertions(
@@ -1237,14 +1259,12 @@ pub fn call_insertions(
         .enumerate()
         .flat_map(|(i, l)| l.wanted.iter().map(move |w| Wanted { locus: i, ..*w }))
         .collect();
-    // Reading on is cheaper than a new seek within about half a CRAM slice (10,000 reads by default)
-    let max_gap = (5000.0 * profile.read_len as f64 / profile.mean_depth) as i64;
     let fetch = |mut wanted: Vec<Wanted>, loci: &mut [Locus]| -> Result<(), String> {
         wanted.sort_unstable();
         let groups: Vec<&[Wanted]> =
-            wanted.chunk_by(|a, b| a.tid == b.tid && b.pos - a.pos <= max_gap).collect();
+            wanted.chunk_by(|a, b| profile.read_on((a.tid, a.pos), (b.tid, b.pos))).collect();
         let found = Mutex::new(Vec::new());
-        parallel(groups.len(), threads, bam, ref_fa, |i, reader, _| {
+        parallel(groups.len(), threads, bam, ref_fa, true, |i, reader, _| {
             let mut local = Vec::new();
             fetch_group(reader, groups[i], profile, &mut local)?;
             found.lock().unwrap().append(&mut local);
@@ -1258,15 +1278,18 @@ pub fn call_insertions(
     fetch(wanted, &mut loci)?;
 
     let mut reader = BamReader::open(bam, ref_fa, threads)?;
-    reader.skip_aux();
+    reader.fast_seeks();
     let orphans = Orphans::load(&mut reader)?;
     let mut calls: Vec<Option<SvCandidate>> = vec![None; loci.len()];
     let mut pending: Vec<usize> = (0..loci.len()).collect();
     // Twice what the longest contig can hold
-    let max_pool = (2.0 * MAX_CONTIG as f64 * profile.mean_depth / profile.read_len as f64) as usize;
+    let max_pool = (2.0 * MAX_CONTIG as f64 * recruit_depth(profile) / profile.read_len as f64) as usize;
+    // A round adds about one fragment length to either contig; allow twice the fragments that cover both.
+    // Mates in more places, each a seek, are those of a repeat whose copies the contigs do not tell apart
+    let max_places = (2.0 * profile.isize_median * recruit_depth(profile) / profile.read_len as f64) as usize;
     for round in 0..=MAX_ROUNDS {
         let steps = Mutex::new(Vec::new());
-        parallel(pending.len(), threads, bam, ref_fa, |i, reader, fasta| {
+        parallel(pending.len(), threads, bam, ref_fa, true, |i, reader, fasta| {
             let step = resolve(&loci[pending[i]], reader, fasta, contigs, &orphans, profile)?;
             steps.lock().unwrap().push((pending[i], step));
             Ok(())
@@ -1304,9 +1327,9 @@ pub fn call_insertions(
         if round == MAX_ROUNDS || windows.is_empty() {
             break;
         }
-        let groups: Vec<&[Window]> = windows.chunk_by(|a, b| a.0 == b.0 && b.1 - a.1 <= max_gap).collect();
+        let groups: Vec<&[Window]> = windows.chunk_by(|a, b| profile.read_on((a.0, a.1), (b.0, b.1))).collect();
         let found = Mutex::new(Vec::new());
-        parallel(groups.len(), threads, bam, ref_fa, |i, reader, fasta| {
+        parallel(groups.len(), threads, bam, ref_fa, true, |i, reader, fasta| {
             let mut local = Vec::new();
             let chrom = &contigs[groups[i][0].0 as usize].0;
             search_group(reader, fasta, chrom, groups[i], &tips, profile, &mut local)?;
@@ -1316,6 +1339,7 @@ pub fn call_insertions(
         let mut found = found.into_inner().unwrap();
         found.sort_by_key(|r| (r.window, r.qhash, r.is_read1));
         let mut mates = Vec::new();
+        let mut places: FxHashMap<usize, HashSet<(i32, i64)>> = FxHashMap::default();
         let active = std::mem::take(&mut pending);
         for r in found {
             let locus = &mut loci[r.window.2];
@@ -1329,13 +1353,15 @@ pub fn call_insertions(
             }
             if r.mate.tid >= 0 && locus.seen.insert((r.qhash, !r.is_read1)) {
                 mates.push(Wanted { slot: locus.pool.len(), ..r.mate });
+                places.entry(r.window.2).or_default().insert((r.mate.tid, r.mate.pos / profile.max_seek_gap()));
                 locus.pool.push(Vec::new());
                 locus.spots.push((r.mate.tid, r.mate.pos));
             }
         }
-        pending.retain(|&i| loci[i].pool.len() <= max_pool);
+        let scattered = |i: &usize| places.get(i).is_some_and(|p| p.len() > max_places);
         pending.sort_unstable();
         pending.dedup();
+        pending.retain(|i| loci[*i].pool.len() <= max_pool && !scattered(i));
         // The others are done
         for i in active.into_iter().filter(|i| pending.binary_search(i).is_err()) {
             let locus = &mut loci[i];

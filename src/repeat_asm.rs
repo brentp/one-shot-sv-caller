@@ -9,11 +9,10 @@
 
 use crate::hts::{BAM_FMREVERSE, BAM_FREVERSE};
 use crate::local_asm::{
-    base_to_2bit, extract_kmers_with_pos, extract_svs_from_haplotype, AssembledSv, FxHashMap, HapSv, FxHashSet, Kmer, KmerSpec, LocalRead,
+    base_to_2bit, extract_svs_from_haplotype, kmers_with_pos, AssembledSv, FxHashMap, HapSv, FxHashSet, Kmer, KmerSpec, LocalRead,
 };
 use crate::stats::SampleProfile;
 use std::cell::OnceCell;
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -27,7 +26,7 @@ pub fn repeat_interval(seq: &[u8], s: usize, e: usize, gap: usize, max_dist: usi
     let spec = KmerSpec::new(K);
     let mut last: FxHashMap<Kmer, usize> = FxHashMap::default();
     let mut marked = vec![false; seq.len()];
-    for (p, km) in extract_kmers_with_pos(seq, &spec) {
+    for (p, km) in kmers_with_pos(seq, &spec) {
         if let Some(q) = last.insert(km, p) {
             if p - q <= max_dist {
                 marked[q..q + K].fill(true);
@@ -67,6 +66,8 @@ const SEED: usize = 16;
 const SEED_STRIDE: usize = 10;
 /// Log-likelihood cost of one mismatching base (error rate about 0.7%).
 const LN_MISMATCH: f64 = -6.0;
+/// Well below a stray read's likelihood.
+const MAX_MISMATCHES: u32 = 20;
 
 struct PackedRead {
     words: Vec<u64>,
@@ -111,7 +112,7 @@ impl PackedRead {
             .map(|(p, k)| (p as u16, k))
             .collect();
         // A full-length read with this many mismatches still holds an intact sampled seed.
-        let max_mm = (seq.len() / 35).max(1) as u32;
+        let max_mm = (seq.len() as u32 / 35).clamp(1, MAX_MISMATCHES);
         Self { words, mask, len: seq.len(), seeds, max_mm }
     }
 }
@@ -119,9 +120,9 @@ impl PackedRead {
 struct PackedHap {
     words: Vec<u64>,
     len: usize,
-    kmers: Vec<u32>,
     head: Vec<i32>,
-    next: Vec<i32>,
+    /// Seed at each position, and the previous position in the same slot of `head`.
+    chain: Vec<(u32, i32)>,
 }
 
 impl PackedHap {
@@ -132,14 +133,12 @@ impl PackedHap {
         let mut h = Self {
             words,
             len: seq.len(),
-            kmers: vec![0; seq.len()],
             head: vec![-1; size],
-            next: vec![-1; seq.len()],
+            chain: vec![(0, -1); seq.len()],
         };
         for (p, km) in seeds(seq) {
             let s = h.slot(km);
-            h.kmers[p] = km;
-            h.next[p] = h.head[s];
+            h.chain[p] = (km, h.head[s]);
             h.head[s] = p as i32;
         }
         h
@@ -167,26 +166,31 @@ impl PackedHap {
         mm
     }
 
-    /// Append ungapped full-length placements of `r`, as `(position + offset, likelihood relative to
-    /// a perfect match)`.
-    fn placements(&self, r: &PackedRead, offset: i32, diags: &mut Vec<i32>, out: &mut Vec<(i32, f64)>) {
-        diags.clear();
+    /// Append ungapped full-length placements of `r` in order, as `(position + offset, likelihood
+    /// relative to a perfect match)`, which `lik` holds by mismatches. `diags` is an empty bitmap of positions on the haplotype.
+    fn placements(&self, r: &PackedRead, offset: i32, lik: &[f64], diags: &mut [u64], out: &mut Vec<(i32, f64)>) {
+        let Some(last) = self.len.checked_sub(r.len) else { return };
+        let (mut lo, mut hi) = (usize::MAX, 0);
         for &(rp, km) in &r.seeds {
             let mut p = self.head[self.slot(km)];
             while p >= 0 {
-                if self.kmers[p as usize] == km {
-                    diags.push(p - rp as i32);
+                let (seed, before) = self.chain[p as usize];
+                let d = (p - rp as i32) as usize; // wraps beyond `last` if negative
+                if seed == km && d <= last {
+                    diags[d / 64] |= 1 << (d % 64);
+                    (lo, hi) = (lo.min(d / 64), hi.max(d / 64));
                 }
-                p = self.next[p as usize];
+                p = before;
             }
         }
-        diags.sort_unstable();
-        diags.dedup();
-        for &d in diags.iter() {
-            if d >= 0 && d as usize + r.len <= self.len {
-                let mm = self.mismatches(r, d as usize);
+        for w in lo..=hi {
+            let mut bits = std::mem::take(&mut diags[w]);
+            while bits != 0 {
+                let d = 64 * w + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let mm = self.mismatches(r, d);
                 if mm <= r.max_mm {
-                    out.push((d + offset, (LN_MISMATCH * mm as f64).exp()));
+                    out.push((d as i32 + offset, lik[mm as usize]));
                 }
             }
         }
@@ -215,6 +219,8 @@ struct Frag {
 pub struct FragModel {
     frags: Vec<Frag>,
     insert_pdf: Vec<f64>,
+    /// Likelihood of a placement by its number of mismatches.
+    mismatch_lik: Vec<f64>,
     /// Fragment starts per base of one haplotype.
     rate: f64,
     /// Likelihood of a read that comes from elsewhere or carries indel errors.
@@ -244,7 +250,7 @@ impl FragModel {
         let h = PackedHap::new(&hap[self.margins[0]..hap.len() - self.margins[1]]);
         let (lo, hi) = (self.flanks.0 as i32 - ANCHOR, (hap.len() - self.flanks.1) as i32 + ANCHOR);
         let internal = |start: i32, end: i32| (start > lo && end < hi) as usize;
-        let (mut diags, mut pf, mut pr) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut diags, mut pf, mut pr) = (vec![0; h.len / 64 + 1], Vec::new(), Vec::new());
         let frag_l = self
             .frags
             .iter()
@@ -258,7 +264,7 @@ impl FragModel {
                         match site {
                             Site::Left(d) => out.push((*d, 1.0)),
                             Site::Right(d) => out.push((hap.len() as i32 - d, 1.0)),
-                            Site::Free(r) => h.placements(r, off, &mut diags, out),
+                            Site::Free(r) => h.placements(r, off, &self.mismatch_lik, &mut diags, out),
                         }
                         for &(p, l) in out.iter() {
                             sum[internal(p, p + len)] += l * lone;
@@ -304,8 +310,9 @@ impl FragModel {
         // Fit the seen fraction of internal fragments by expectation maximisation
         let (shape, rate) = SEEN_PRIOR;
         let mut seen = (shape - 1.0) / rate;
+        let inner: Vec<(f64, f64)> = ls.iter().copied().filter(|l| l.1 > 0.0).collect();
         for _ in 0..6 {
-            let n: f64 = ls.iter().filter(|l| l.1 > 0.0).map(|l| seen * l.1 / (l.0 + seen * l.1)).sum();
+            let n: f64 = inner.iter().map(|l| seen * l.1 / (l.0 + seen * l.1)).sum();
             seen = (shape - 1.0 + n) / (rate + expect[1]);
         }
         ls.iter().map(|l| (l.0 + seen * l.1).ln()).sum::<f64>() - expect[0] - seen * expect[1]
@@ -334,14 +341,19 @@ impl RepeatLocus<'_> {
 
 const NONE: u32 = u32::MAX;
 
+struct Node {
+    kmer: Kmer,
+    count: u16,
+    next: [u32; 4],
+    prev: [u32; 4],
+}
+
 /// De Bruijn graph of the reads: nodes are k-mers, edges join k-mers adjacent in a read.
 struct KmerGraph {
     spec: KmerSpec,
-    ids: FxHashMap<Kmer, u32>,
-    kmers: Vec<Kmer>,
-    count: Vec<u16>,
-    next: Vec<[u32; 4]>,
-    prev: Vec<[u32; 4]>,
+    /// Open-addressing table of the nodes by k-mer, with room for every k-mer of the reads.
+    table: Vec<u32>,
+    nodes: Vec<Node>,
     /// Nodes seen often enough to start an ear, most frequent first.
     seeds: Vec<u32>,
     /// Expected count of a k-mer present once on one haplotype.
@@ -358,43 +370,57 @@ struct Walk {
 impl KmerGraph {
     fn new(reads: &[&LocalRead], k: usize, hap_depth: f64, rlen: usize) -> Self {
         let unit = hap_depth * (rlen - k + 1) as f64 / rlen as f64 * 0.997f64.powi(k as i32);
+        let spec = KmerSpec::new(k);
+        let n: usize = reads.iter().map(|r| (r.seq.len() + 1).saturating_sub(k)).sum();
         let mut g = Self {
-            spec: KmerSpec::new(k),
-            ids: FxHashMap::default(),
-            kmers: Vec::new(),
-            count: Vec::new(),
-            next: Vec::new(),
-            prev: Vec::new(),
+            spec: spec.clone(),
+            table: vec![NONE; (n + 1).next_power_of_two()],
+            nodes: Vec::with_capacity(n / 4),
             seeds: Vec::new(),
             unit,
         };
-        g.ids.reserve(reads.len() * 32);
         for r in reads {
             let mut last = (0usize, NONE);
-            for (p, km) in extract_kmers_with_pos(&r.seq, &g.spec) {
-                let id = *g.ids.entry(km).or_insert(g.kmers.len() as u32);
-                if id as usize == g.kmers.len() {
-                    g.kmers.push(km);
-                    g.count.push(0);
-                    g.next.push([NONE; 4]);
-                    g.prev.push([NONE; 4]);
+            for (p, km) in kmers_with_pos(&r.seq, &spec) {
+                let from = if last.0 + 1 == p { last.1 } else { NONE };
+                let code = KmerSpec::last_code(km);
+                // An edge seen before saves the lookup
+                let mut id = if from == NONE { NONE } else { g.nodes[from as usize].next[code] };
+                if id == NONE {
+                    let slot = g.slot(km);
+                    id = g.table[slot];
+                    if id == NONE {
+                        id = g.nodes.len() as u32;
+                        g.table[slot] = id;
+                        g.nodes.push(Node { kmer: km, count: 0, next: [NONE; 4], prev: [NONE; 4] });
+                    }
+                    if from != NONE {
+                        g.nodes[from as usize].next[code] = id;
+                        let first = g.spec.first_code(g.nodes[from as usize].kmer);
+                        g.nodes[id as usize].prev[first] = from;
+                    }
                 }
-                g.count[id as usize] = g.count[id as usize].saturating_add(1);
-                if last.1 != NONE && last.0 + 1 == p {
-                    let first = g.kmers[last.1 as usize];
-                    g.next[last.1 as usize][KmerSpec::last_code(km)] = id;
-                    g.prev[id as usize][g.spec.first_code(first)] = last.1;
-                }
+                let count = &mut g.nodes[id as usize].count;
+                *count = count.saturating_add(1);
                 last = (p, id);
             }
         }
-        g.seeds = (0..g.kmers.len() as u32).filter(|&i| g.count[i as usize] >= MIN_SEED_COUNT).collect();
-        g.seeds.sort_by_key(|&i| std::cmp::Reverse(g.count[i as usize])); // stable: read order breaks ties
+        g.seeds = (0..g.nodes.len() as u32).filter(|&i| g.nodes[i as usize].count >= MIN_SEED_COUNT).collect();
+        g.seeds.sort_by_key(|&i| std::cmp::Reverse(g.nodes[i as usize].count)); // stable: read order breaks ties
         g
     }
 
+    /// Slot of the table that holds the node of `km`, or is free for it.
+    fn slot(&self, km: Kmer) -> usize {
+        let mut s = km.mix() as usize & (self.table.len() - 1);
+        while self.table[s] != NONE && self.nodes[self.table[s] as usize].kmer != km {
+            s = (s + 1) & (self.table.len() - 1);
+        }
+        s
+    }
+
     /// Node of each k-mer of `seq` (`NONE` if absent from the reads).
-    fn nodes(&self, seq: &[u8]) -> Vec<u32> {
+    fn path(&self, seq: &[u8]) -> Vec<u32> {
         let k = self.spec.k;
         let mut out: Vec<u32> = Vec::with_capacity(seq.len());
         let mut km = Kmer::default();
@@ -402,23 +428,23 @@ impl KmerGraph {
             let code = base_to_2bit(b).unwrap_or(0);
             km = self.spec.push_right(km, code);
             if i + 1 >= k {
-                let linked = out.last().map_or(NONE, |&p| if p == NONE { NONE } else { self.next[p as usize][code as usize] });
-                out.push(if linked != NONE { linked } else { self.ids.get(&km).copied().unwrap_or(NONE) });
+                let linked = out.last().map_or(NONE, |&p| if p == NONE { NONE } else { self.nodes[p as usize].next[code as usize] });
+                out.push(if linked != NONE { linked } else { self.table[self.slot(km)] });
             }
         }
         out
     }
 
-    /// Poisson log-likelihood gain of changing the copy number of a k-mer from `n` to `m`.
-    #[inline]
-    fn gain(&self, count: u16, n: u16, m: u16) -> f64 {
+    /// Poisson log-likelihood gain of changing the copy number of a k-mer from `n` to `m`, as a factor
+    /// of its count and a constant to subtract.
+    fn gain(&self, n: u16, m: u16) -> (f64, f64) {
         let (a, b) = (self.unit * n as f64 + 0.3, self.unit * m as f64 + 0.3);
-        count as f64 * (b / a).ln() - (b - a)
+        ((b / a).ln(), b - a)
     }
 
     #[inline]
     fn base(&self, id: u32, right: bool) -> u8 {
-        let km = self.kmers[id as usize];
+        let km = self.nodes[id as usize].kmer;
         b"ACGT"[if right { KmerSpec::last_code(km) } else { self.spec.first_code(km) }]
     }
 
@@ -427,7 +453,7 @@ impl KmerGraph {
         for t in w.touched.drain(..) {
             w.from[t as usize] = NONE;
         }
-        w.from.resize(w.from.len().max(self.kmers.len()), NONE);
+        w.from.resize(w.from.len().max(self.nodes.len()), NONE);
         w.touched.push(from);
         w.from[from as usize] = from;
         let mut i = 0;
@@ -446,7 +472,8 @@ impl KmerGraph {
                 }
                 return Some((u, bases));
             }
-            for &v in if right { &self.next[u as usize] } else { &self.prev[u as usize] } {
+            let node = &self.nodes[u as usize];
+            for &v in if right { &node.next } else { &node.prev } {
                 if v != NONE && w.from[v as usize] == NONE {
                     w.from[v as usize] = u;
                     w.touched.push(v);
@@ -479,13 +506,13 @@ const MAX_UNIT_EDITS: usize = 12;
 const MAX_WALK_NODES: usize = 2000;
 const MIN_SEED_COUNT: u16 = 3;
 
-/// Propose edits of `hap` (the other haplotype being `other`), ranked by k-mer count fit.
-fn propose(g: &KmerGraph, w: &mut Walk, hap: &[u8], other: &[u8]) -> Vec<Edit> {
+/// Propose edits of `hap` (the other haplotype being `other`), ranked by k-mer count fit. `hn` and `on`
+/// are the paths of both in the graph.
+fn propose(g: &KmerGraph, w: &mut Walk, [hap, other]: [&[u8]; 2], [hn, on]: [&[u32]; 2]) -> Vec<Edit> {
     let k = g.spec.k;
-    let (hn, on) = (g.nodes(hap), g.nodes(other));
-    let n_nodes = g.kmers.len();
+    let n_nodes = g.nodes.len();
     let mut copies = vec![0u16; n_nodes];
-    for &id in hn.iter().chain(&on).filter(|&&id| id != NONE) {
+    for &id in hn.iter().chain(on).filter(|&&id| id != NONE) {
         copies[id as usize] += 1;
     }
     // Occurrences of each node in `hap` as linked lists, and prefix sums of the fit gained by
@@ -500,14 +527,18 @@ fn propose(g: &KmerGraph, w: &mut Walk, hap: &[u8], other: &[u8]) -> Vec<Edit> {
     }
     let occurrences = |id: u32| std::iter::successors(Some(first[id as usize]).filter(|&i| i != NONE), |&i| Some(following[i as usize]).filter(|&i| i != NONE));
     let (mut add, mut rem) = (vec![0.0; hn.len() + 1], vec![0.0; hn.len() + 1]);
+    let max_copies = copies.iter().copied().max().unwrap_or(0).max(1);
+    let gains: Vec<_> = (0..=max_copies).map(|n| (g.gain(n, n + 1), g.gain(n, n.saturating_sub(1)))).collect();
+    let fit = |count: u16, by: (f64, f64)| count as f64 * by.0 - by.1;
     for (i, &id) in hn.iter().enumerate() {
-        let (c, n) = if id == NONE { (0, 1) } else { (g.count[id as usize], copies[id as usize]) };
-        add[i + 1] = add[i] + g.gain(c, n, n + 1);
-        rem[i + 1] = rem[i] + g.gain(c, n, n - 1);
+        let (c, n) = if id == NONE { (0, 1) } else { (g.nodes[id as usize].count, copies[id as usize]) };
+        add[i + 1] = add[i] + fit(c, gains[n as usize].0);
+        rem[i + 1] = rem[i] + fit(c, gains[n as usize].1);
     }
 
     // Gain or loss of the sequence between two occurrences of a k-mer; best site per length
-    let mut best: FxHashMap<i64, (f64, usize, usize, usize)> = FxHashMap::default();
+    let max_loss = hn.len().min(MAX_CORE);
+    let mut best = vec![(f64::MIN, 0u32, 0u32, 0u32); max_loss + MAX_CORE + 1];
     for i in 0..hn.len() {
         for j in std::iter::successors(Some(following[i]).filter(|&j| j != NONE), |&j| Some(following[j as usize]).filter(|&j| j != NONE)).take(12) {
             let j = j as usize;
@@ -515,25 +546,26 @@ fn propose(g: &KmerGraph, w: &mut Walk, hap: &[u8], other: &[u8]) -> Vec<Edit> {
             if d > MAX_CORE {
                 break;
             }
-            let mut consider = |delta: i64, gain: f64, copies: usize| {
-                let e = best.entry(delta).or_insert((f64::MIN, 0, 0, 0));
+            let mut consider = |slot: usize, gain: f64, copies: u32| {
+                let e = &mut best[slot];
                 if gain > e.0 {
-                    *e = (gain, i, j, copies);
+                    *e = (gain, i as u32, j as u32, copies);
                 }
             };
-            consider(-(d as i64), rem[j] - rem[i], 0);
+            consider(max_loss - d, rem[j] - rem[i], 0);
             for m in [1usize, 3, 8] {
                 if m * d <= MAX_CORE {
-                    consider((d * m) as i64, (add[j] - add[i]) * m as f64, m);
+                    consider(max_loss + d * m, (add[j] - add[i]) * m as f64, m as u32);
                 }
             }
         }
     }
-    let mut units: Vec<(f64, usize, usize, usize)> = best.into_values().collect();
+    let mut units: Vec<_> = best.into_iter().filter(|u| u.0 > f64::MIN).collect();
     units.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1, a.2, a.3).cmp(&(b.1, b.2, b.3))));
     let mut edits: Vec<Edit> = units
         .into_iter()
         .take(MAX_UNIT_EDITS)
+        .map(|(gain, i, j, m)| (gain, i as usize, j as usize, m as usize))
         .map(|(gain, i, j, m)| Edit { gain, start: i, end: if m == 0 { j } else { i }, seq: hap[i..j].repeat(m) })
         .collect();
 
@@ -555,7 +587,7 @@ fn propose(g: &KmerGraph, w: &mut Walk, hap: &[u8], other: &[u8]) -> Vec<Edit> {
     edits.append(&mut cross);
 
     // Ears: chains of k-mers absent from `hap` that the reads want (another copy of)
-    let gain_of = |id: u32| g.gain(g.count[id as usize], copies[id as usize], copies[id as usize] + 1);
+    let gain_of = |id: u32| fit(g.nodes[id as usize].count, gains[copies[id as usize] as usize].0);
     let mut wanted: Vec<bool> = vec![false; n_nodes];
     for &id in &g.seeds {
         wanted[id as usize] = first[id as usize] == NONE && gain_of(id) > 0.0;
@@ -570,8 +602,9 @@ fn propose(g: &KmerGraph, w: &mut Walk, hap: &[u8], other: &[u8]) -> Vec<Edit> {
         let mut bases = [Vec::new(), Vec::new()];
         for (right, end, bases) in ends.iter_mut().zip(&mut bases).enumerate().map(|(d, (e, b))| (d == 1, e, b)) {
             loop {
-                let adj = if right { &g.next[*end as usize] } else { &g.prev[*end as usize] };
-                let Some(&v) = adj.iter().filter(|&&v| v != NONE && wanted[v as usize]).max_by_key(|&&v| g.count[v as usize]) else { break };
+                let node = &g.nodes[*end as usize];
+                let adj = if right { &node.next } else { &node.prev };
+                let Some(&v) = adj.iter().filter(|&&v| v != NONE && wanted[v as usize]).max_by_key(|&&v| g.nodes[v as usize].count) else { break };
                 wanted[v as usize] = false;
                 gain += gain_of(v);
                 bases.push(g.base(v, right));
@@ -580,7 +613,7 @@ fn propose(g: &KmerGraph, w: &mut Walk, hap: &[u8], other: &[u8]) -> Vec<Edit> {
         }
         let [mut seq, tail] = bases;
         seq.reverse();
-        seq.extend(g.spec.decode(g.kmers[seed as usize]));
+        seq.extend(g.spec.decode(g.nodes[seed as usize].kmer));
         seq.extend(tail);
         chains.push((gain, ends[0], ends[1], seq));
     }
@@ -608,15 +641,34 @@ fn propose(g: &KmerGraph, w: &mut Walk, hap: &[u8], other: &[u8]) -> Vec<Edit> {
     edits
 }
 
+/// Stands for the sequence itself when haplotypes are compared: 64 bits make a collision within a locus negligible.
 fn hash_seq(s: &[u8]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+    s.chunks(8).fold(s.len() as u64, |h, c| {
+        let word = c.iter().fold(0, |w, &b| w << 8 | b as u64);
+        let h = (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^ h >> 32
+    })
+}
+
+/// A scored haplotype.
+pub struct Hap {
+    seq: Vec<u8>,
+    key: u64,
+    score: HapScore,
+    /// Log-likelihood of the homozygous pair.
+    hom: f64,
+}
+
+impl Hap {
+    fn new(seq: Vec<u8>, key: u64, model: &FragModel) -> Rc<Self> {
+        let score = model.score_hap(&seq);
+        let hom = model.pair_loglik(&score, &score);
+        Rc::new(Self { seq, key, score, hom })
+    }
 }
 
 pub struct Assembly {
-    pub haps: [Rc<Vec<u8>>; 2],
-    pub scores: [Rc<HapScore>; 2],
+    pub haps: [Rc<Hap>; 2],
     pub loglik: f64,
     /// Length changes and log-likelihood of every pair explored, starting with the reference.
     pub explored: Vec<([i64; 2], f64)>,
@@ -683,6 +735,7 @@ pub fn build_model(loc: &RepeatLocus, reads: &[&LocalRead], hap_depth: f64, prof
     FragModel {
         frags,
         insert_pdf,
+        mismatch_lik: (0..=MAX_MISMATCHES).map(|mm| (LN_MISMATCH * mm as f64).exp()).collect(),
         rate: hap_depth / (2.0 * profile.read_len as f64),
         stray: (LN_MISMATCH * 5.0).exp(),
         flanks: (loc.core.0, loc.ref_win.len() - loc.core.1),
@@ -713,8 +766,7 @@ const MAX_DROP: f64 = 30.0;
 
 /// A haplotype pair in the search with its untried edits.
 struct State {
-    haps: [Rc<Vec<u8>>; 2],
-    scores: [Rc<HapScore>; 2],
+    haps: [Rc<Hap>; 2],
     loglik: f64,
     edits: Vec<(usize, Edit)>,
     first_k: usize,
@@ -722,8 +774,8 @@ struct State {
 }
 
 impl State {
-    fn new(haps: [Rc<Vec<u8>>; 2], scores: [Rc<HapScore>; 2], loglik: f64, first_k: usize) -> Self {
-        Self { haps, scores, loglik, edits: Vec::new(), first_k, done_k: 0 }
+    fn new(haps: [Rc<Hap>; 2], loglik: f64, first_k: usize) -> Self {
+        Self { haps, loglik, edits: Vec::new(), first_k, done_k: 0 }
     }
 
     fn open(&self, n_k: usize) -> bool {
@@ -741,16 +793,17 @@ pub fn assemble(loc: &RepeatLocus, reads: &[&LocalRead], model: &FragModel, hap_
     let (s, e) = (loc.win_start + margins[0] as i64, loc.win_start + (loc.ref_win.len() - margins[1]) as i64);
     let near: Vec<&LocalRead> = reads.iter().copied().filter(|r| r.ref_end > s && r.pos < e).collect();
     let graphs: Vec<OnceCell<KmerGraph>> = ks.iter().map(|_| OnceCell::new()).collect();
-    let ref_score = Rc::new(model.score_hap(loc.ref_win));
-    let loglik = model.pair_loglik(&ref_score, &ref_score);
-    let ref_hap = Rc::new(loc.ref_win.to_vec());
-    let mut states = vec![State::new([ref_hap.clone(), ref_hap], [ref_score.clone(), ref_score], loglik, 0)];
+    let ref_hap = Hap::new(loc.ref_win.to_vec(), hash_seq(loc.ref_win), model);
+    // The same haplotype is often proposed again with another partner
+    let mut scored: FxHashMap<u64, Rc<Hap>> = FxHashMap::default();
+    scored.insert(ref_hap.key, ref_hap.clone());
+    let mut states = vec![State::new([ref_hap.clone(), ref_hap.clone()], ref_hap.hom, 0)];
     let (mut best, mut evals, mut best_at) = (0usize, 0usize, 0usize);
     let mut tried: FxHashSet<u64> = FxHashSet::default();
     let mut walk = Walk::default();
 
     // Best-first search: always work on the most likely pair that still has untried edits
-    let mut stall = if model.unexplained(&states[0].scores[0], &states[0].scores[1]) < 3 { MAX_STALL / 5 } else { MAX_STALL };
+    let mut stall = if model.unexplained(&ref_hap.score, &ref_hap.score) < 3 { MAX_STALL / 5 } else { MAX_STALL };
     while evals < MAX_EVALS && evals - best_at < stall {
         let Some(si) = (0..states.len())
             .filter(|&i| states[i].open(graphs.len()))
@@ -763,9 +816,11 @@ pub fn assemble(loc: &RepeatLocus, reads: &[&LocalRead], model: &FragModel, hap_
             let ki = (st.first_k + st.done_k) % ks.len();
             let g = graphs[ki].get_or_init(|| KmerGraph::new(&near, ks[ki], hap_depth, rlen));
             st.done_k += 1;
-            for side in 0..if st.haps[0] == st.haps[1] { 1 } else { 2 } {
-                let [hap, other] = [side, 1 - side].map(|h| &st.haps[h][margins[0]..st.haps[h].len() - margins[1]]);
-                let mut e = propose(g, &mut walk, hap, other);
+            let seqs = st.haps.each_ref().map(|h| &h.seq[margins[0]..h.seq.len() - margins[1]]);
+            let paths = seqs.map(|s| g.path(s));
+            for side in 0..if st.haps[0].key == st.haps[1].key { 1 } else { 2 } {
+                let sides = [side, 1 - side];
+                let mut e = propose(g, &mut walk, sides.map(|h| seqs[h]), sides.map(|h| &paths[h][..]));
                 e.iter_mut().for_each(|e| (e.start, e.end) = (e.start + margins[0], e.end + margins[0]));
                 st.edits.extend(e.into_iter().map(|e| (side, e)));
             }
@@ -774,38 +829,34 @@ pub fn assemble(loc: &RepeatLocus, reads: &[&LocalRead], model: &FragModel, hap_
         for _ in 0..6 {
             let Some((side, e)) = states[si].edits.pop() else { break };
             let st = &states[si];
-            let hap = e.apply(&st.haps[side]);
-            if hap.len() < 2 * rlen || !tried.insert(hash_seq(&hap).wrapping_add(hash_seq(&st.haps[1 - side]))) {
+            let other = &st.haps[1 - side];
+            let seq = e.apply(&st.haps[side].seq);
+            let key = hash_seq(&seq);
+            if seq.len() < 2 * rlen || !tried.insert(key.wrapping_add(other.key)) {
                 continue;
             }
-            let s = Rc::new(model.score_hap(&hap));
+            let hap = scored.entry(key).or_insert_with(|| Hap::new(seq, key, model)).clone();
             evals += 1;
-            let het = model.pair_loglik(&s, &st.scores[1 - side]);
-            let hom = model.pair_loglik(&s, &s);
-            let v = het.max(hom);
+            let het = model.pair_loglik(&hap.score, &other.score);
+            let v = het.max(hap.hom);
             if v < states[best].loglik - MAX_DROP {
                 continue;
             }
-            let hap = Rc::new(hap);
             let first_k = (st.first_k + st.done_k - 1) % graphs.len();
-            let new = if hom >= het {
-                State::new([hap.clone(), hap], [s.clone(), s], v, first_k)
-            } else {
-                State::new([hap, st.haps[1 - side].clone()], [s, st.scores[1 - side].clone()], v, first_k)
-            };
-            states.push(new);
+            let partner = if hap.hom >= het { hap.clone() } else { other.clone() };
+            states.push(State::new([hap, partner], v, first_k));
             if v > states[best].loglik + MIN_GAIN {
                 best = states.len() - 1;
                 best_at = evals;
-                let [a, b] = &states[best].scores;
-                stall = if model.unexplained(a, b) < 3 { MAX_STALL / 5 } else { MAX_STALL };
+                let [a, b] = &states[best].haps;
+                stall = if model.unexplained(&a.score, &b.score) < 3 { MAX_STALL / 5 } else { MAX_STALL };
             }
         }
     }
-    let net = |h: &Rc<Vec<u8>>| h.len() as i64 - loc.ref_win.len() as i64;
+    let net = |h: &Rc<Hap>| h.seq.len() as i64 - loc.ref_win.len() as i64;
     let explored = states.iter().map(|s| (s.haps.each_ref().map(net), s.loglik)).collect();
-    let State { haps, scores, loglik, .. } = states.swap_remove(best);
-    Assembly { haps, scores, loglik, explored }
+    let State { haps, loglik, .. } = states.swap_remove(best);
+    Assembly { haps, loglik, explored }
 }
 
 // ---------------------------------------------------------------------------
@@ -848,9 +899,11 @@ pub fn call_repeat_locus(
     let hap_depth = flank_hap_depth(loc, reads, profile);
     let model = build_model(loc, reads, hap_depth, profile);
     let asm = assemble(loc, reads, &model, hap_depth, profile);
-    let scores = &asm.scores;
     let n = loc.ref_win.len();
-    let svs = asm.haps.each_ref().map(|h| extract_svs_from_haplotype(loc.ref_win, 0, n, h));
+    let extract = |h: &Rc<Hap>| Rc::new(extract_svs_from_haplotype(loc.ref_win, 0, n, &h.seq));
+    let first = extract(&asm.haps[0]);
+    let second = if asm.haps[0].key == asm.haps[1].key { first.clone() } else { extract(&asm.haps[1]) };
+    let svs = [first, second];
     let net = |v: &HapSv| v.alt_a.len() as i64 - v.ref_a.len() as i64;
     let same_allele = |a: &HapSv, b: &HapSv| {
         let (x, y) = (net(a), net(b));
@@ -859,8 +912,8 @@ pub fn call_repeat_locus(
     let total = |h: &HapScore, i: usize| h.frag_l[i][0] + h.frag_l[i][1];
     let mut out: Vec<AssembledSv> = Vec::new();
     for side in 0..2 {
-        let hap = &asm.haps[side];
-        for sv in &svs[side] {
+        let (hap, score, other) = (&asm.haps[side].seq, &asm.haps[side].score, &asm.haps[1 - side].score);
+        for sv in svs[side].iter() {
             let hom = svs[1 - side].iter().any(|o| same_allele(sv, o));
             if hom && side == 1 {
                 continue; // reported with the first haplotype
@@ -871,8 +924,8 @@ pub fn call_repeat_locus(
             let reverted = model.score_hap(&reverted);
             let support = (0..model.frags.len())
                 .filter(|&i| {
-                    let rest = total(&reverted, i) + if hom { 0.0 } else { total(&scores[1 - side], i) };
-                    total(&scores[side], i) > 20.0 * rest
+                    let rest = total(&reverted, i) + if hom { 0.0 } else { total(other, i) };
+                    total(score, i) > 20.0 * rest
                 })
                 .count();
             // Best explored pair without an allele of similar length

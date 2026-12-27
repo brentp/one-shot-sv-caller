@@ -143,6 +143,17 @@ impl SampleProfile {
         (self.isize_median + 4.0 * self.isize_sd) as i64
     }
 
+    /// Distance up to which reading on is cheaper than a new seek: about half a CRAM slice (10,000 reads
+    /// by default).
+    pub fn max_seek_gap(&self) -> i64 {
+        (5000.0 * self.read_len as f64 / self.mean_depth) as i64
+    }
+
+    /// Whether to read on from one place to the next. Whole megabases are left to separate threads.
+    pub fn read_on(&self, a: (i32, i64), b: (i32, i64)) -> bool {
+        a.0 == b.0 && b.1 - a.1 <= self.max_seek_gap() && a.1 / 1_000_000 == b.1 / 1_000_000
+    }
+
     pub fn min_sr_support(&self) -> usize {
         ((self.mean_depth * 0.10).round() as usize).clamp(3, 10)
     }
