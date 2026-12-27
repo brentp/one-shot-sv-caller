@@ -12,7 +12,7 @@ use crate::hts::{
     BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP, CIGAR_H, CIGAR_S,
 };
 use crate::local_asm::{FxHashMap, HapIndex, LocalRead};
-use crate::repeat_asm::{repeat_interval, RepeatCall, MAX_CORE, MIN_CALL_PROB, MIN_JUNCTION_TEST_PROB};
+use crate::repeat_asm::{repeat_interval, JunctionEvidence, RepeatCall, MAX_CORE, MAX_PERIOD, MIN_CALL_PROB, MIN_JUNCTION_TEST_PROB};
 use crate::stats::SampleProfile;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -140,7 +140,7 @@ impl Junction {
             let start = (pos - MAX_CORE as i64 / 2).max(0);
             let seq = fasta.fetch(&contigs[tid as usize].0, start, pos + MAX_CORE as i64 / 2)?;
             let at = (pos - start) as usize;
-            let (lo, hi) = repeat_interval(&seq, at, at + 1, profile.read_len as usize / 2, 1000);
+            let (lo, hi) = repeat_interval(&seq, at, at + 1, profile.read_len as usize / 2, MAX_PERIOD);
             let window = (
                 (start + lo as i64 - profile.read_len).max(0),
                 (start + hi as i64 + profile.read_len).min(contigs[tid as usize].1),
@@ -473,7 +473,9 @@ fn test_repeat_junction(
     let Some(t) = j.count(tumor, [c.tid1, c.tid2], profile)? else {
         return Ok((r.prob, "HIGH_DEPTH"));
     };
-    let p = r.probability(c.svlen, profile.read_len, Some((t.unique, t.reference / j.refs.len())));
+    let evidence =
+        JunctionEvidence { unique_alt: t.unique, reference: t.reference / j.refs.len(), length_llr: t.length_llr };
+    let p = r.probability(c.svlen, profile.read_len, Some(&evidence));
     if p < MIN_CALL_PROB {
         return Ok((p, "LOW_REPEAT_PROB"));
     }
@@ -744,6 +746,8 @@ mod tests {
                 gt: "0/1",
                 support: 8,
                 margin: 12.0,
+                gain: 20.0,
+                balanced: false,
                 prob: 0.6,
                 hap_depth: 15.0,
                 unexplained: 1,
@@ -759,7 +763,9 @@ mod tests {
                 gt: "0/1",
                 support: 1,
                 margin: -5.0,
-                prob: 0.05,
+                gain: 0.0,
+                balanced: false,
+                prob: 0.01,
                 hap_depth: 15.0,
                 unexplained: 10,
                 core: (1000, 1200),

@@ -9,9 +9,35 @@ pub struct SampleProfile {
     pub isize_median: f64,
     pub isize_sd: f64,
     pub isize_max: i64,
+    /// Probability of each insert size up to `isize_max`.
+    pub insert_pdf: Vec<f64>,
     pub mean_depth: f64,
     /// True when no matched normal is given (germline / tumor-only mode).
     pub germline: bool,
+}
+
+/// Share of fragments of any length: chimeras and mapping errors.
+const ODD_INSERTS: f64 = 0.02;
+
+fn normal_pdf(mean: f64, sd: f64, n: usize) -> Vec<f64> {
+    let density = |x: usize| (-0.5 * ((x as f64 - mean) / sd).powi(2)).exp() / (sd * 2.506628);
+    (0..n).map(|x| (1.0 - ODD_INSERTS) * density(x) + ODD_INSERTS / n as f64).collect()
+}
+
+/// Distribution of the observed insert sizes, smoothed by a normal kernel. Real libraries have a long right tail.
+fn smooth_pdf(isizes: &[i64], sd: f64, n: usize) -> Vec<f64> {
+    let mut counts = vec![0.0; n];
+    isizes.iter().filter(|&&x| (x as usize) < n).for_each(|&x| counts[x as usize] += 1.0);
+    let total = counts.iter().sum::<f64>().max(1.0);
+    let half = (3.0 * sd) as usize;
+    let kernel: Vec<f64> = (0..=2 * half).map(|i| (-0.5 * ((i as f64 - half as f64) / sd).powi(2)).exp()).collect();
+    let norm = kernel.iter().sum::<f64>() * total;
+    (0..n)
+        .map(|x| {
+            let near = kernel.iter().enumerate().filter_map(|(i, k)| Some(k * counts.get((x + i).checked_sub(half)?)?));
+            (1.0 - ODD_INSERTS) * near.sum::<f64>() / norm + ODD_INSERTS / n as f64
+        })
+        .collect()
 }
 
 impl Default for SampleProfile {
@@ -21,6 +47,7 @@ impl Default for SampleProfile {
             isize_median: 400.0,
             isize_sd: 90.0,
             isize_max: 950,
+            insert_pdf: normal_pdf(400.0, 90.0, 951),
             mean_depth: 30.0,
             germline: true,
         }
@@ -107,7 +134,7 @@ impl SampleProfile {
         rlens.sort_unstable();
         let read_len = rlens[rlens.len() / 2].max(50);
 
-        let (isize_median, isize_sd, isize_max) = if isizes.len() >= 100 {
+        let (isize_median, isize_sd, isize_max, insert_pdf) = if isizes.len() >= 100 {
             isizes.sort_unstable();
             let med = isizes[isizes.len() / 2] as f64;
             let mut devs: Vec<f64> = isizes.iter().map(|&x| (x as f64 - med).abs()).collect();
@@ -116,9 +143,10 @@ impl SampleProfile {
             let sd = (1.4826 * mad).max(25.0);
             let p999 = isizes[(isizes.len() * 999 / 1000).min(isizes.len() - 1)];
             let max_i = ((med + 6.0 * sd).round() as i64).max(p999 + read_len / 2);
-            (med, sd, max_i)
+            (med, sd, max_i, smooth_pdf(&isizes, sd / 10.0, max_i as usize + 1))
         } else {
-            (400.0, 90.0, 950)
+            let d = Self::default();
+            (d.isize_median, d.isize_sd, d.isize_max, d.insert_pdf)
         };
 
         let mean_depth = if !window_depths.is_empty() {
@@ -133,6 +161,7 @@ impl SampleProfile {
             isize_median,
             isize_sd,
             isize_max,
+            insert_pdf,
             mean_depth,
             germline: true,
         })
@@ -172,5 +201,18 @@ impl SampleProfile {
 
     pub fn max_local_depth(&self) -> f64 {
         (self.mean_depth * 4.5).max(120.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_sizes_keep_their_skewed_distribution() {
+        let sizes: Vec<i64> = (0..1000).map(|i| 300 + i % 50 + if i % 10 == 0 { 400 } else { 0 }).collect();
+        let pdf = smooth_pdf(&sizes, 10.0, 1001);
+        assert!((pdf.iter().sum::<f64>() - 1.0).abs() < 0.01);
+        assert!(pdf[325] > 5.0 * pdf[725] && pdf[725] > 5.0 * pdf[525] && pdf[1000] > 0.0);
     }
 }

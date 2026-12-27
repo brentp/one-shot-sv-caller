@@ -1595,6 +1595,8 @@ mod tests {
                 unexplained: 5,
                 core,
                 margin: 10.0,
+                gain: 10.0,
+                balanced: false,
                 prob,
             }),
             ..Default::default()

@@ -9,7 +9,8 @@
 
 use crate::hts::{BAM_FMREVERSE, BAM_FREVERSE};
 use crate::local_asm::{
-    base_to_2bit, extract_svs_from_haplotype, kmers_with_pos, AssembledSv, FxHashMap, HapSv, FxHashSet, Kmer, KmerSpec, LocalRead,
+    base_to_2bit, extract_svs_from_haplotype, kmers_with_pos, AssembledSv, FxHashMap, FxHashSet, HapSv, Kmer, KmerSpec,
+    LocalRead, MIN_SV_LEN,
 };
 use crate::stats::SampleProfile;
 use std::cell::OnceCell;
@@ -724,17 +725,9 @@ pub fn build_model(loc: &RepeatLocus, reads: &[&LocalRead], hap_depth: f64, prof
         }
         frags.push(f);
     }
-    let (mu, sd) = (profile.isize_median, profile.isize_sd.max(1.0));
-    let n = profile.isize_max as usize + 1;
-    let insert_pdf = (0..n)
-        .map(|x| {
-            let z = (x as f64 - mu) / sd;
-            0.98 * (-0.5 * z * z).exp() / (sd * 2.506628) + 0.02 / n as f64
-        })
-        .collect();
     FragModel {
         frags,
-        insert_pdf,
+        insert_pdf: profile.insert_pdf.clone(),
         mismatch_lik: (0..=MAX_MISMATCHES).map(|mm| (LN_MISMATCH * mm as f64).exp()).collect(),
         rate: hap_depth / (2.0 * profile.read_len as f64),
         stray: (LN_MISMATCH * 5.0).exp(),
@@ -877,6 +870,10 @@ pub struct RepeatCall {
     pub core: (i64, i64),
     /// Log-likelihood ratio over the best alternative with another allele length.
     pub margin: f64,
+    /// Log-likelihood lost if one copy of the allele reverts to the reference.
+    pub gain: f64,
+    /// Next to a gain or loss of similar length on the same haplotype: diverged sequence rather than an SV.
+    pub balanced: bool,
     /// Probability that the allele is right.
     pub prob: f64,
 }
@@ -884,7 +881,7 @@ pub struct RepeatCall {
 /// Calls below this probability are filtered.
 pub const MIN_CALL_PROB: f64 = 0.45;
 /// Pre-junction probability below which junction confirmation cannot realistically reach `MIN_CALL_PROB`.
-pub const MIN_JUNCTION_TEST_PROB: f64 = 0.10;
+pub const MIN_JUNCTION_TEST_PROB: f64 = 0.03;
 
 fn signed_ln1p(x: f64) -> f64 {
     x.abs().ln_1p().copysign(x)
@@ -900,31 +897,48 @@ fn junction_llr(unique_alt: usize, reference: usize, hap_depth: f64) -> f64 {
 }
 
 impl RepeatCall {
-    /// Logistic model of the probability that a repeat allele is right, from its supporting fragments
-    /// per haploid depth, signed log-likelihood margin over rival lengths, length in reads, unexplained
-    /// local fragments per haploid depth, junction confirmation, variant type, and genotype.
-    /// Fitted on HG002 chr19 and chr20.
-    pub fn probability(&self, svlen: i64, read_len: i64, junction: Option<(usize, usize)>) -> f64 {
+    /// Logistic model of the probability that a repeat allele is right, from its fragments and likelihood
+    /// ratios, its length in reads, and, once it is tested, the counts at its junction. Fitted on HG002 chr19
+    /// and chr20.
+    pub fn probability(&self, svlen: i64, read_len: i64, junction: Option<&JunctionEvidence>) -> f64 {
         let hd = self.hap_depth.max(1.0);
+        // Log-likelihood ratios are sums over fragments, so they grow with depth
+        let llr = |x: f64| signed_ln1p(x * 15.0 / hd);
+        let is_del = (svlen < 0) as u8 as f64;
         let ln_sup = (15.0 * self.support as f64 / hd).ln_1p();
-        let m_sgn = signed_ln1p(self.margin);
         let ln_len = (svlen.abs().max(1) as f64 / read_len.max(1) as f64).ln();
         let unexp_dp = (self.unexplained as f64 / hd).ln_1p();
-        let j_llr = junction.map_or(0.0, |(u, r)| junction_llr(u, r, hd));
-        let z = -2.44
-            + 1.01 * ln_sup
-            + 0.20 * m_sgn
-            - 0.81 * ln_len
-            - 0.42 * unexp_dp
-            + 0.34 * j_llr
-            + 0.91 * (svlen < 0) as u8 as f64
-            + 0.89 * (self.gt == "1/1") as u8 as f64;
+        let at_junction = junction.map_or(0.0, |j| {
+            0.19 * junction_llr(j.unique_alt, j.reference, hd) - 0.54 * j.reference as f64 / hd
+                + 0.95 * is_del * llr(j.length_llr)
+        });
+        let z = -2.32
+            + (0.26 + 0.59 * is_del) * ln_sup
+            + 0.13 * llr(self.margin)
+            + 0.37 * llr(self.gain.max(0.0))
+            - 0.53 * ln_len
+            - 0.40 * unexp_dp
+            + at_junction
+            - 0.19 * is_del
+            - 1.31 * self.balanced as u8 as f64
+            + 1.82 * (self.gt == "1/1") as u8 as f64;
         1.0 / (1.0 + (-z).exp())
     }
 }
 
+/// Fragments at the junction of a repeat allele.
+pub struct JunctionEvidence {
+    /// Uniquely mapped fragments that prefer the alternate allele.
+    pub unique_alt: usize,
+    pub reference: usize,
+    /// Log-likelihood ratio of a deletion from the lengths of the fragments across it.
+    pub length_llr: f64,
+}
+
 /// Longest repeat assembled as one locus.
 pub const MAX_CORE: usize = 4000;
+/// Longest distance between similar copies that are seen as one repeat.
+pub const MAX_PERIOD: usize = 2500;
 
 /// SV-sized differences between the best haplotype pair and the reference.
 pub fn call_repeat_locus(
@@ -977,6 +991,12 @@ pub fn call_repeat_locus(
                 .map(|x| x.1)
                 .fold(asm.explored[0].1, f64::max);
             let margin = asm.loglik - rival;
+            let balanced = svs[side].iter().any(|o| {
+                let near = net(o);
+                let gap = o.ref_range.start.max(sv.ref_range.start) as i64 - o.ref_range.end.min(sv.ref_range.end) as i64;
+                near * sv_net < 0 && (near + sv_net).abs() < MIN_SV_LEN as i64 && gap < near.abs().min(sv_net.abs())
+            });
+            let gain = asm.loglik - model.pair_loglik(&reverted, other);
             let mut call = RepeatCall {
                 gt: if hom { "1/1" } else { "0/1" },
                 support,
@@ -984,6 +1004,8 @@ pub fn call_repeat_locus(
                 unexplained,
                 core,
                 margin,
+                gain,
+                balanced,
                 prob: 0.0,
             };
             call.prob = call.probability(sv_net, profile.read_len, None);
@@ -1092,7 +1114,7 @@ mod tests {
 
     #[test]
     fn test_call_probability_respects_signed_margin_unexplained_and_junction() {
-        let p = |margin, unexplained, junc| {
+        let p = |margin, unexplained, junction: Option<(usize, usize)>| {
             let r = RepeatCall {
                 gt: "0/1",
                 support: 10,
@@ -1100,9 +1122,12 @@ mod tests {
                 unexplained,
                 core: (0, 100),
                 margin,
+                gain: 0.0,
+                balanced: false,
                 prob: 0.0,
             };
-            r.probability(100, 150, junc)
+            let junction = junction.map(|(unique_alt, reference)| JunctionEvidence { unique_alt, reference, length_llr: 0.0 });
+            r.probability(100, 150, junction.as_ref())
         };
         assert!(p(-3.0, 10, None) < p(0.0, 10, None));
         assert!(p(0.0, 10, None) < p(10.0, 10, None));
@@ -1110,5 +1135,27 @@ mod tests {
         assert!((p(5.0, 10, Some((0, 0))) - p(5.0, 10, None)).abs() < 1e-12);
         assert!(p(5.0, 10, Some((0, 30))) < p(5.0, 10, Some((0, 0))));
         assert!(p(5.0, 10, Some((12, 12))) > p(5.0, 10, Some((0, 0))));
+    }
+
+    #[test]
+    fn test_fragment_lengths_and_diverged_neighbour_change_deletion_probability() {
+        let p = |svlen, length_llr, balanced| {
+            let r = RepeatCall {
+                gt: "0/1",
+                support: 5,
+                hap_depth: 15.0,
+                unexplained: 10,
+                core: (0, 1000),
+                margin: 5.0,
+                gain: 50.0,
+                balanced,
+                prob: 0.0,
+            };
+            r.probability(svlen, 150, Some(&JunctionEvidence { unique_alt: 5, reference: 10, length_llr }))
+        };
+        assert!(p(-300, 8.0, false) > p(-300, 0.0, false));
+        assert!(p(-300, -8.0, false) < p(-300, 0.0, false));
+        assert_eq!(p(300, 8.0, false), p(300, 0.0, false)); // lengths are only measured for deletions
+        assert!(p(-300, 0.0, true) < p(-300, 0.0, false));
     }
 }

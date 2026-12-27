@@ -802,13 +802,18 @@ enum CigarOp {
     Del(usize),
 }
 
-// Scaled integer scores (x4)
-const MATCH: i32 = 8;
-const MISMATCH: i32 = -20;
-const Q1: i32 = 32; // short gap open
-const E1: i32 = 8; // short gap ext
-const Q2: i32 = 120; // long gap open
+// Scores for aligning an assembled haplotype to the reference, as in the assembly-to-reference preset (asm5) of
+// minimap2. They decide how a repeat haplotype is split into indels, so calls are comparable with those from assemblies.
+const MATCH: i32 = 1;
+const MISMATCH: i32 = -19;
+const Q1: i32 = 39; // short gap open
+const E1: i32 = 3; // short gap ext
+const Q2: i32 = 81; // long gap open
 const E2: i32 = 1; // long gap ext
+
+fn gap_cost(len: usize) -> i32 {
+    if len == 0 { 0 } else { (Q1 + E1 * len as i32).min(Q2 + E2 * len as i32) }
+}
 
 /// Whether the best alignment can gain or lose `MIN_SV_LEN` bases at one place: false if one with a
 /// single gap of the length difference already scores more than any that does.
@@ -818,9 +823,8 @@ fn may_hold_sv_gap(a: &[u8], b: &[u8]) -> bool {
     if diff >= MIN_SV_LEN {
         return true;
     }
-    let gap = |len: usize| if len == 0 { 0 } else { (Q1 + E1 * len as i32).min(Q2 + E2 * len as i32) };
     // At least that much of `long` is then unmatched, and all but `diff` of it made up for by a gap in `long`
-    let bound = MATCH * (long.len() as i32 - MIN_SV_LEN as i32) - gap(MIN_SV_LEN) - gap(MIN_SV_LEN - diff);
+    let bound = MATCH * (long.len() as i32 - MIN_SV_LEN as i32) - gap_cost(MIN_SV_LEN) - gap_cost(MIN_SV_LEN - diff);
     // Mismatches with the gap at the end, then with it moved to the left base by base
     let mut mm = short.iter().zip(long).filter(|(x, y)| x != y).count() as i32;
     let mut fewest = mm;
@@ -828,25 +832,38 @@ fn may_hold_sv_gap(a: &[u8], b: &[u8]) -> bool {
         mm += (short[i] != long[i + diff]) as i32 - (short[i] != long[i]) as i32;
         fewest = fewest.min(mm);
     }
-    MATCH * short.len() as i32 + (MISMATCH - MATCH) * fewest - gap(diff) <= bound
+    MATCH * short.len() as i32 + (MISMATCH - MATCH) * fewest - gap_cost(diff) <= bound
 }
 
-/// Banded two-piece affine-gap global alignment of `ref_seq` (n) and `alt_seq` (m).
-/// Uses a steep short-gap penalty and shallow long-gap penalty so 30–1000bp SV indels
-/// remain consolidated as single clean indels rather than fracturing around random matches.
+/// Best two-piece affine-gap global alignment, from a band that is widened until no path beyond it can score more.
 fn align_two_piece_gotoh(ref_seq: &[u8], alt_seq: &[u8]) -> Option<Vec<CigarOp>> {
+    let (shorter, diff) = (ref_seq.len().min(alt_seq.len()), ref_seq.len().abs_diff(alt_seq.len()));
+    let mut pad = 96;
+    loop {
+        let (ops, score) = align_in_band(ref_seq, alt_seq, pad)?;
+        // A path beyond the band has a gap longer than `pad` and another one that returns from it
+        let beyond = MATCH * (shorter as i32 - pad as i32) - gap_cost(pad) - gap_cost(pad + diff);
+        if pad >= shorter || score >= beyond {
+            return Some(ops);
+        }
+        pad *= 3;
+    }
+}
+
+/// Alignment of `ref_seq` (n) and `alt_seq` (m) and its score, within `pad` of the diagonals of their ends.
+fn align_in_band(ref_seq: &[u8], alt_seq: &[u8], pad: usize) -> Option<(Vec<CigarOp>, i32)> {
     let n = ref_seq.len();
     let m = alt_seq.len();
     if n == 0 && m == 0 {
-        return Some(Vec::new());
+        return Some((Vec::new(), 0));
     }
     if n == 0 {
-        return Some(vec![CigarOp::Ins(m)]);
+        return Some((vec![CigarOp::Ins(m)], -gap_cost(m)));
     }
     if m == 0 {
-        return Some(vec![CigarOp::Del(n)]);
+        return Some((vec![CigarOp::Del(n)], -gap_cost(n)));
     }
-    if (n + 1) * (m.abs_diff(n) + 193) > 40_000_000 {
+    if (n + 1) * (m.abs_diff(n) + 2 * pad + 1) > 40_000_000 {
         return None;
     }
 
@@ -859,7 +876,7 @@ fn align_two_piece_gotoh(ref_seq: &[u8], alt_seq: &[u8]) -> Option<Vec<CigarOp>>
 
     // Band around diagonals spanning 0..(m - n)
     let diff = m as isize - n as isize;
-    let pad = 96isize;
+    let pad = pad as isize;
     let d_lo = diff.min(0) - pad;
     let d_hi = diff.max(0) + pad;
     let band_w = (d_hi - d_lo + 1) as usize;
@@ -964,6 +981,7 @@ fn align_two_piece_gotoh(ref_seq: &[u8], alt_seq: &[u8]) -> Option<Vec<CigarOp>>
             state = s as u8;
         }
     }
+    let score = prev[state as usize][c_end];
 
     let mut ops_rev: Vec<CigarOp> = Vec::new();
     let mut i = n;
@@ -1027,7 +1045,7 @@ fn align_two_piece_gotoh(ref_seq: &[u8], alt_seq: &[u8]) -> Option<Vec<CigarOp>>
         }
     }
     ops_rev.reverse();
-    Some(ops_rev)
+    Some((ops_rev, score))
 }
 
 /// Left-normalize a VCF allele `(pos_in_ref_win, ref_allele, alt_allele)` against `ref_win`.
@@ -1060,7 +1078,7 @@ fn left_normalize(
     (pos, ref_a, alt_a)
 }
 
-const MIN_SV_LEN: usize = 30;
+pub(crate) const MIN_SV_LEN: usize = 30;
 
 /// An SV-sized difference between a haplotype and the reference window.
 pub(crate) struct HapSv {
@@ -1071,7 +1089,7 @@ pub(crate) struct HapSv {
     pub hap_range: Range<usize>,
 }
 
-/// Extract SV-sized indels (`|net| >= MIN_SV_LEN`) by aligning `alt_hap` against `ref_win[ref_start..ref_end]`.
+/// Extract indels of at least `MIN_SV_LEN` by aligning `alt_hap` against `ref_win[ref_start..ref_end]`.
 /// Alleles are left-normalized within `ref_win`; ranges are as aligned.
 pub(crate) fn extract_svs_from_haplotype(
     ref_win: &[u8],
@@ -1128,52 +1146,16 @@ pub(crate) fn extract_svs_from_haplotype(
         None => return out,
     };
 
-    // Walk CIGAR ops, merging adjacent Del+Ins (or Ins+Del) if separated by <= 4bp of match
-    let mut r_pos = 0usize;
-    let mut a_pos = 0usize;
-    let mut idx = 0usize;
-    while idx < ops.len() {
-        match ops[idx] {
-            CigarOp::Match(l) => {
-                r_pos += l;
-                a_pos += l;
-                idx += 1;
-            }
-            CigarOp::Ins(_) | CigarOp::Del(_) => {
-                let r0 = r_pos;
-                let a0 = a_pos;
-                let mut end_idx = idx;
-                while end_idx < ops.len() {
-                    match ops[end_idx] {
-                        CigarOp::Ins(l) => {
-                            a_pos += l;
-                            end_idx += 1;
-                        }
-                        CigarOp::Del(l) => {
-                            r_pos += l;
-                            end_idx += 1;
-                        }
-                        CigarOp::Match(l) if l <= 4 && end_idx + 1 < ops.len() => {
-                            if !matches!(ops[end_idx + 1], CigarOp::Match(_)) {
-                                r_pos += l;
-                                a_pos += l;
-                                end_idx += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-                let r_len = r_pos - r0;
-                let a_len = a_pos - a0;
-                let net = a_len.abs_diff(r_len);
-                // Require SV-sized net indel and reject messy complex replacements
-                if net >= MIN_SV_LEN && r_len.min(a_len) <= 30 && base_off + r0 > 0 {
-                    out.push(make(r0..r_pos, a0..a_pos));
-                }
-                idx = end_idx;
-            }
+    let (mut r, mut a) = (0, 0);
+    for op in ops {
+        let (r0, a0) = (r, a);
+        match op {
+            CigarOp::Match(l) => (r, a) = (r + l, a + l),
+            CigarOp::Ins(l) => a += l,
+            CigarOp::Del(l) => r += l,
+        }
+        if !matches!(op, CigarOp::Match(_)) && (r - r0).max(a - a0) >= MIN_SV_LEN && base_off + r0 > 0 {
+            out.push(make(r0..r, a0..a));
         }
     }
     out
@@ -2064,5 +2046,26 @@ mod tests {
 
         let svs = assemble_locus_with_ref(0, 1000, &ref_win, read_refs, &profile);
         assert!(svs.is_empty(), "expected 0 SVs for a 3bp deletion near repeat, got {:?}", svs.len());
+    }
+
+    #[test]
+    fn neighbouring_gain_and_loss_are_separate_alleles() {
+        let (a, b, c) = (pseudo_dna(300, 1), pseudo_dna(80, 2), pseudo_dna(300, 3));
+        let (gained, mid) = (pseudo_dna(120, 4), pseudo_dna(20, 5));
+        let reference = [&a[..], &b, &mid, &c].concat();
+        let hap = [&a[..], &mid, &gained, &c].concat();
+        let nets: Vec<i64> = extract_svs_from_haplotype(&reference, 0, reference.len(), &hap)
+            .iter()
+            .map(|v| v.alt_a.len() as i64 - v.ref_a.len() as i64)
+            .collect();
+        assert_eq!(nets, [-80, 120]);
+
+        // Far off the diagonal between the ends
+        let (b, gained, mid) = (pseudo_dna(500, 6), pseudo_dna(500, 7), pseudo_dna(100, 8));
+        let reference = [&a[..], &b, &mid, &c].concat();
+        let hap = [&a[..], &mid, &gained, &c].concat();
+        let svs = extract_svs_from_haplotype(&reference, 0, reference.len(), &hap);
+        let nets: Vec<i64> = svs.iter().map(|v| v.alt_a.len() as i64 - v.ref_a.len() as i64).collect();
+        assert_eq!(nets, [-500, 500]);
     }
 }

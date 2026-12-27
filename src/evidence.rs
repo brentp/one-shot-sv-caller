@@ -5,7 +5,7 @@ use crate::hts::{
 };
 use crate::insertion::Anchor;
 use crate::local_asm::{assemble_locus_with_ref, ActiveLocus, AssembledSv, LocalRead, ASM_FLANK};
-use crate::repeat_asm::{call_repeat_locus, repeat_interval, RepeatLocus, MAX_CORE};
+use crate::repeat_asm::{call_repeat_locus, repeat_interval, RepeatLocus, MAX_CORE, MAX_PERIOD};
 use crate::stats::SampleProfile;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -479,7 +479,7 @@ fn flush_ready_loci(
         let (cs, ce) = if big.is_empty() {
             (0, 0)
         } else {
-            repeat_interval(&big, (start - big_s) as usize, (end - big_s) as usize, 100, 1000)
+            repeat_interval(&big, (start - big_s) as usize, (end - big_s) as usize, 100, MAX_PERIOD)
         };
         let window = (cs - (flank as usize).min(cs), (ce + flank as usize).min(big.len()));
         if ce > 0 && ce - cs <= MAX_CORE && cs as i64 >= flank && !big[window.0..window.1].contains(&b'N') {
