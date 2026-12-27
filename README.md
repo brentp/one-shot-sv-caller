@@ -27,4 +27,7 @@ On a second HG002 library (chr21+22) the same build scores 75.20% precision, 44.
 Insertions of 250 bp or more in tandem repeats are the largest remaining class of missed calls.
 
 COLO829 tumor-normal at `06c5ce6`: 2.52% precision and 72.06% recall (49 of 68 events). Most of the 1,899 false positives are
-assembled indels under 500 bp, so somatic calls are not usable yet. The tumor-only score is pending.
+assembled indels under 500 bp, so somatic calls are not usable yet.
+
+COLO829 tumor-only at `06c5ce6`: 0.32% precision and 80.88% recall (55 of 68 events). Of the 17,396 false positives, 14,692 also have
+support in the matched normal, so they are mostly germline; 2,704 do not.
