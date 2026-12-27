@@ -8,3 +8,4 @@ b427d95,REJECTED: Regional discordant mate recruitment recovered one truth event
 32f6efe,REJECTED: Assembly shortcuts with looser early stop added a false positive at unchanged recall (high-depth gate inactive),70.21,18.45,HG002
 60c7fe4,EXPERIMENT ONLY: Scratch reuse and scoring shortcuts matched main accuracy and reduced chr20 interval CPU time from 38.4s to 28.0s,70.45,18.45,HG002
 4026995,REJECTED: Sequence-resolved tandem duplications added a false positive without recall gain and risk losing the second breakend,70.21,18.45,HG002
+eb972a7,REJECTED: Capped diploid read likelihoods gained only 0.17 points of recall and showed insertion length bias,70.45,18.62,HG002
