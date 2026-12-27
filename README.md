@@ -22,10 +22,10 @@ On x86-64 the build needs a CPU with AVX2 (2013 or later); remove `.cargo/config
 | Caller | Precision | Recall | F1 |
 |---|---:|---:|---:|
 | Manta baseline (chr21+22) | 87.88% | 15.93% | 26.97% |
-| ossv `a686be0` (chr21+22) | 74.29% | 41.60% | 53.33% |
+| ossv `9a71e2d` (chr21+22) | 74.29% | 41.60% | 53.33% |
 
 Held-out chr18 at `df9331e`: 82.41% precision, 40.72% recall and 54.51% F1 (`06c5ce6`: 83.08%, 20.60%, 33.01%).
-On a second HG002 library (chr21+22) the same build scores 75.20% precision, 44.04% recall and 55.55% F1.
+On a second HG002 library (chr21+22) `9a71e2d` scores 74.23% precision, 45.60% recall and 56.50% F1.
 Insertions of 250 bp or more in tandem repeats are the largest remaining class of missed calls.
 
 COLO829 tumor-normal at `06c5ce6`: 2.52% precision and 72.06% recall (49 of 68 events). Most of the 1,899 false positives are

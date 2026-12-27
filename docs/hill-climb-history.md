@@ -5,3 +5,4 @@ commit-hash,precision,recall,runtime,memory,short change description
 c5c4d70,72.21,23.32,230s,433MB,Dispersed and novel insertions from recruited mates (loaded machine: runtime inflated)
 df9331e,74.43,39.08,225s,556MB,Diploid repeat-aware assembly (4 threads; shared machine)
 a686be0,74.29,41.60,477s,684MB,Iterative recruitment for long insertions (4 threads; heavily loaded machine)
+9a71e2d,74.29,41.60,324s,380MB,Optimization round: 40% less CPU (2 threads; before: 596s and 501MB on the same machine load)
