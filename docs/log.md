@@ -14,3 +14,4 @@ fdc6a72,REJECTED: Extending both insertion flanks from a single seed pair left p
 a44d2f8,REJECTED: Comparing short insertion alleles within one k-mer size gained only 0.24 points of precision at unchanged recall,70.69,18.45,HG002
 43f157b,REJECTED: Anchored unmapped mate consensus and independent bridge validation left pooled scores unchanged,70.45,18.45,HG002
 dca0228,REJECTED: Fragment linkage resolved synthetic forks but restrictive junction seeding limited recovery and pooled scores were unchanged,70.45,18.45,HG002
+414df78,REJECTED: Comparing assemblies across k-mer sizes gained 0.26 points of recall but lost 3.35 points of precision,67.10,18.71,HG002
