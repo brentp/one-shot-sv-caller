@@ -36,7 +36,7 @@ OssvBam *ossv_bam_open(const char *path, const char *ref_path, int threads) {
 void ossv_bam_skip_aux(OssvBam *b) {
     if (b->fp->format.format != cram) return;
     hts_set_opt(b->fp, CRAM_OPT_REQUIRED_FIELDS,
-                SAM_QNAME | SAM_FLAG | SAM_RNAME | SAM_POS | SAM_MAPQ | SAM_CIGAR | SAM_SEQ | SAM_QUAL);
+                SAM_QNAME | SAM_FLAG | SAM_RNAME | SAM_POS | SAM_MAPQ | SAM_CIGAR | SAM_RNEXT | SAM_PNEXT | SAM_SEQ | SAM_QUAL);
     hts_set_opt(b->fp, CRAM_OPT_DECODE_MD, 0);
 }
 
