@@ -6,7 +6,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 // Fast non-cryptographic FxHasher (zero external dependencies)
 #[derive(Default)]
-struct FxHasher(u64);
+pub struct FxHasher(u64);
 
 impl Hasher for FxHasher {
     #[inline]
@@ -25,7 +25,7 @@ impl Hasher for FxHasher {
     }
 }
 
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// Compact primary read buffered in the sliding window during sequential chunk scanning.

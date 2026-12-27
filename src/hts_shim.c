@@ -4,6 +4,7 @@
 #include <htslib/sam.h>
 #include <htslib/faidx.h>
 #include <htslib/hts.h>
+#include <htslib/cram.h>
 
 typedef struct {
     htsFile *fp;
@@ -29,6 +30,14 @@ OssvBam *ossv_bam_open(const char *path, const char *ref_path, int threads) {
     b->idx = sam_index_load(b->fp, path);
     b->rec = bam_init1();
     return b;
+}
+
+/* Skip decoding auxiliary tags (CRAM only; a no-op for BAM). */
+void ossv_bam_skip_aux(OssvBam *b) {
+    if (b->fp->format.format != cram) return;
+    hts_set_opt(b->fp, CRAM_OPT_REQUIRED_FIELDS,
+                SAM_QNAME | SAM_FLAG | SAM_RNAME | SAM_POS | SAM_MAPQ | SAM_CIGAR | SAM_SEQ | SAM_QUAL);
+    hts_set_opt(b->fp, CRAM_OPT_DECODE_MD, 0);
 }
 
 void ossv_bam_close(OssvBam *b) {

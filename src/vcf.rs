@@ -37,6 +37,7 @@ const VCF_HEADER_BODY: &str = "\
 ##INFO=<ID=ASM,Number=1,Type=Integer,Description=\"Local DBG assembly haplotype-validated fragment support\">
 ##INFO=<ID=VAF,Number=1,Type=Float,Description=\"Estimated variant allele fraction\">
 ##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Imprecise structural variation\">
+##INFO=<ID=RECRUITED,Number=0,Type=Flag,Description=\"Insertion assembled from mates recruited genome-wide\">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
 ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths for ref and alt\">
 ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Local read depth\">
@@ -73,7 +74,11 @@ pub fn write_vcf(
         let c2 = &contigs[c.tid2 as usize].0;
         let alt_supp = c.total_support();
         let qual = (alt_supp * 15).min(999);
-        let imp = if c.imprecise { ";IMPRECISE" } else { "" };
+        let imp = match (c.imprecise, c.recruited_gt) {
+            (true, _) => ";IMPRECISE",
+            (_, Some(_)) => ";RECRUITED",
+            _ => "",
+        };
         let base_info = format!(
             "SR={};PE={};CIG={};CLIP={};ASM={};VAF={:.3}{}",
             c.sr_count, c.pe_count, c.cigar_count, c.clip_count, c.asm_count, c.vaf, imp
@@ -126,9 +131,10 @@ pub fn write_vcf(
                     (anchor.to_string(), a)
                 };
                 let svlen = alt_s.len() as i64 - ref_s.len() as i64;
+                let end_1b = pos1_1b + ref_s.len() as i64 - 1;
                 let line = format!(
                     "{}\t{}\tossv_INS_{}\t{}\t{}\t{}\tPASS\tSVTYPE=INS;SVLEN={};END={};{}\tGT:AD:DP\t{}",
-                    c1, pos1_1b, id_counter, ref_s, alt_s, qual, svlen, pos1_1b, base_info, fmt
+                    c1, pos1_1b, id_counter, ref_s, alt_s, qual, svlen, end_1b, base_info, fmt
                 );
                 records.push((c.tid1, pos1_1b, line));
             }

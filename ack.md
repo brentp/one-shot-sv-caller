@@ -25,3 +25,9 @@ Ideas incorporated into `ossv` from published structural variant calling literat
 
 - **vt normalize** — Tan, A., Abecasis, G. R., & Kang, H. M. (2015). *Unified representation of genetic variants.* Bioinformatics, 31(13), 2202–2204.
   `ossv` left-normalizes locally assembled insertion and deletion alleles against the reference window to produce minimal, parsimonious, canonical VCF representations.
+
+- **MELT** — Gardner, E. J., Lam, V. K., Harris, D. N., Chuang, N. T., Scott, E. C., Pittard, W. S., Mills, R. E., 1000 Genomes Project Consortium, & Devine, S. E. (2017). *The Mobile Element Locator Tool (MELT): population-scale mobile element discovery and biology.* Genome Research, 27(11), 1916–1929.
+  `ossv` shares MELT's use of anchored reads whose mates map to other element copies, together with clipped reads at a target-site duplication, to locate mobile element insertions. Instead of an element library, `ossv` assembles the recruited mates and closes any remaining gap from the reference copies they map to.
+
+- **PopIns** — Kehr, B., Melsted, P., & Halldórsson, B. V. (2016). *PopIns: population-scale detection of novel sequence insertions.* Bioinformatics, 32(7), 961–967.
+  `ossv` likewise uses reads that do not align to the reference to recover sequence missing from it. In a single sample, it extends each insertion from its anchored flanks through overlapping unmapped pairs rather than assembling all unmapped reads first.

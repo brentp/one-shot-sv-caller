@@ -838,11 +838,11 @@ pub fn filter_and_genotype(
             }
         }
 
-        c.gt = if c.vaf >= 0.78 && effective_ref <= 2 {
+        c.gt = c.recruited_gt.unwrap_or(if c.vaf >= 0.78 && effective_ref <= 2 {
             "1/1"
         } else {
             "0/1"
-        };
+        });
 
         if let Some(ref mut nr) = normal_reader {
             let ns = count_normal_support(nr, c, contigs, &normal_tid_map, profile)?;

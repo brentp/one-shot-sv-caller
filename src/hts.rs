@@ -15,6 +15,7 @@ struct FaidxT {
 extern "C" {
     fn ossv_bam_open(path: *const c_char, ref_path: *const c_char, threads: c_int) -> *mut OssvBam;
     fn ossv_bam_close(b: *mut OssvBam);
+    fn ossv_bam_skip_aux(b: *mut OssvBam);
     fn ossv_bam_n_targets(b: *const OssvBam) -> c_int;
     fn ossv_bam_target_name(b: *const OssvBam, tid: c_int) -> *const c_char;
     fn ossv_bam_target_len(b: *const OssvBam, tid: c_int) -> i64;
@@ -84,6 +85,11 @@ impl BamReader {
         Ok(Self { ptr })
     }
 
+    /// Leave auxiliary tags undecoded, which makes scattered CRAM seeks cheaper.
+    pub fn skip_aux(&mut self) {
+        unsafe { ossv_bam_skip_aux(self.ptr) }
+    }
+
     pub fn n_targets(&self) -> usize {
         unsafe { ossv_bam_n_targets(self.ptr) as usize }
     }
@@ -113,6 +119,12 @@ impl BamReader {
         } else {
             Ok(())
         }
+    }
+
+    /// Position at the reads that have no coordinate, at the end of the file.
+    pub fn seek_unplaced(&mut self) -> Result<(), String> {
+        const HTS_IDX_NOCOOR: i32 = -2;
+        self.seek_coords(HTS_IDX_NOCOOR, 0, 0)
     }
 
     /// Returns Ok(true) for a record, Ok(false) on clean EOF (-1), Err on I/O or format error (< -1).

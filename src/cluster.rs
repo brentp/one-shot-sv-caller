@@ -46,6 +46,8 @@ pub struct SvCandidate {
     pub asm_ref_count: usize,
     pub asm_validated: bool,
     pub is_long_local_repeat_ins: bool,
+    /// Genotype set by the mate-recruiting insertion caller, which sees both junctions.
+    pub recruited_gt: Option<&'static str>,
     pub fwd_sr: usize,
     pub rev_sr: usize,
     pub both_hi_mapq_sr: usize, // splits with min(a.mapq, b.mapq) >= 25
@@ -85,6 +87,7 @@ impl Default for SvCandidate {
             asm_ref_count: 0,
             asm_validated: false,
             is_long_local_repeat_ins: false,
+            recruited_gt: None,
             fwd_sr: 0,
             rev_sr: 0,
             both_hi_mapq_sr: 0,
@@ -669,6 +672,22 @@ pub fn call_contig_candidates(
     dedup_candidates(cands)
 }
 
+/// Drop other passing insertions within 50 bp of a passing one resolved from recruited mates.
+/// `cands` must be sorted by position.
+pub fn prefer_recruited_insertions(cands: &mut Vec<SvCandidate>) {
+    let recruited: Vec<(i32, i64)> = cands
+        .iter()
+        .filter(|c| c.recruited_gt.is_some() && c.filter == "PASS")
+        .map(|c| (c.tid1, c.pos1))
+        .collect();
+    cands.retain(|c| {
+        let next = recruited.partition_point(|&r| r < (c.tid1, c.pos1 - 50));
+        c.svtype != SvType::Ins
+            || c.recruited_gt.is_some()
+            || !recruited.get(next).is_some_and(|r| r.0 == c.tid1 && r.1 <= c.pos1 + 50)
+    });
+}
+
 fn dedup_candidates(mut cands: Vec<SvCandidate>) -> Vec<SvCandidate> {
     cands.sort_by(|a, b| {
         b.total_support()
@@ -1242,5 +1261,25 @@ mod tests {
         assert_eq!(cands.len(), 2);
         let lens: Vec<i64> = cands.iter().map(|c| c.svlen).collect();
         assert!(lens.contains(&30) && lens.contains(&1000), "lens={:?}", lens);
+    }
+
+    #[test]
+    fn test_recruited_insertion_replaces_neighbours_only_when_it_passes() {
+        let ins = |pos1, recruited_gt, filter| SvCandidate {
+            pos1,
+            svtype: SvType::Ins,
+            recruited_gt,
+            filter,
+            ..Default::default()
+        };
+        let mut cands = vec![
+            ins(970, None, "PASS"),
+            ins(1000, Some("0/1"), "PASS"),
+            ins(1100, None, "PASS"),
+            ins(5000, Some("0/1"), "LOW_VAF"),
+            ins(5010, None, "PASS"),
+        ];
+        prefer_recruited_insertions(&mut cands);
+        assert_eq!(cands.iter().map(|c| c.pos1).collect::<Vec<_>>(), [1000, 1100, 5000, 5010]);
     }
 }

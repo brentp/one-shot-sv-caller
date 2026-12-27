@@ -3,17 +3,19 @@ mod cluster;
 mod evidence;
 mod filter;
 mod hts;
+mod insertion;
 mod local_asm;
 mod stats;
 mod vcf;
 
 use crate::cluster::{
     call_contig_candidates, cluster_pairs_and_merge, cluster_splits,
-    reconstruct_templated_insertions, SvCandidate,
+    prefer_recruited_insertions, reconstruct_templated_insertions, SvCandidate,
 };
 use crate::evidence::{extract_chunk_evidence, DiscPair, SplitEv};
 use crate::filter::filter_and_genotype;
 use crate::hts::{BamReader, FastaReader};
+use crate::insertion::{call_insertions, find_loci, Locus};
 use crate::stats::SampleProfile;
 use crate::vcf::write_vcf;
 use std::collections::HashMap;
@@ -198,13 +200,14 @@ fn main() {
     // Note: intra-contig splits/pairs spanning chunk boundaries within the same contig are collected
     // per contig by keeping cross-chunk pairs/splits if pos2 falls outside the chunk.
     let next_idx = Mutex::new(0usize);
-    let results: Mutex<(Vec<SvCandidate>, Vec<SplitEv>, Vec<DiscPair>)> =
-        Mutex::new((Vec::new(), Vec::new(), Vec::new()));
+    let results: Mutex<(Vec<SvCandidate>, Vec<SplitEv>, Vec<DiscPair>, Vec<Locus>)> =
+        Mutex::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
 
     thread::scope(|scope| {
         for _ in 0..cfg.threads.min(chunks.len().max(1)) {
             scope.spawn(|| {
                 let fasta = FastaReader::open(&cfg.ref_fa).expect("open fasta");
+                let mut local_loci = Vec::new();
                 let mut local_cands = Vec::new();
                 let mut local_global_splits = Vec::new();
                 let mut local_global_pairs = Vec::new();
@@ -259,6 +262,7 @@ fn main() {
                     }
                     ev.intra_pairs = keep_pairs;
 
+                    local_loci.append(&mut find_loci(tid, &ev, &profile));
                     let mut chunk_cands = call_contig_candidates(ev, tid, chrom, &fasta, &profile);
                     local_cands.append(&mut chunk_cands);
                 }
@@ -267,11 +271,12 @@ fn main() {
                 g.0.append(&mut local_cands);
                 g.1.append(&mut local_global_splits);
                 g.2.append(&mut local_global_pairs);
+                g.3.append(&mut local_loci);
             });
         }
     });
 
-    let (mut all_cands, mut global_splits, mut global_pairs) = results.into_inner().unwrap();
+    let (mut all_cands, mut global_splits, mut global_pairs, loci) = results.into_inner().unwrap();
     eprintln!(
         "[ossv] Extracted {} intra-chunk candidates, {} global splits, {} global pairs ({:.1}s)",
         all_cands.len(),
@@ -285,8 +290,18 @@ fn main() {
     cluster_pairs_and_merge(&mut global_pairs, &mut global_cands, &profile);
     all_cands.append(&mut global_cands);
 
+    let n_loci = loci.len();
+    let mut ins = call_insertions(loci, &cfg.bam, &cfg.ref_fa, &contigs, &profile, cfg.threads)
+        .expect("insertion calling failed");
+    eprintln!(
+        "[ossv] Resolved {} of {} insertion loci ({:.1}s)",
+        ins.len(),
+        n_loci,
+        t0.elapsed().as_secs_f64()
+    );
     let fasta = FastaReader::open(&cfg.ref_fa).expect("open fasta");
     reconstruct_templated_insertions(&mut all_cands, &contigs, &fasta);
+    all_cands.append(&mut ins);
     all_cands.sort_by_key(|c| (c.tid1, c.pos1, c.tid2, c.pos2));
 
     // Filter and genotype candidates
@@ -300,6 +315,7 @@ fn main() {
         &profile,
     )
     .expect("filtering failed");
+    prefer_recruited_insertions(&mut all_cands);
 
     let pass_n = write_vcf(&cfg.out, "SAMPLE", &contigs, &all_cands, &fasta)
         .expect("write vcf failed");
