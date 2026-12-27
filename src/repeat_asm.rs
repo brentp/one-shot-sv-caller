@@ -869,6 +869,12 @@ pub struct RepeatCall {
     pub gt: &'static str,
     /// Fragments that need this allele.
     pub support: usize,
+    /// Haploid flank depth at the locus.
+    pub hap_depth: f64,
+    /// Local fragments explained by neither assembled haplotype.
+    pub unexplained: usize,
+    /// Repeat core interval (0-based, half-open) assembled as one locus.
+    pub core: (i64, i64),
     /// Log-likelihood ratio over the best alternative with another allele length.
     pub margin: f64,
     /// Probability that the allele is right.
@@ -876,14 +882,45 @@ pub struct RepeatCall {
 }
 
 /// Calls below this probability are filtered.
-pub const MIN_CALL_PROB: f64 = 0.4;
+pub const MIN_CALL_PROB: f64 = 0.45;
+/// Pre-junction probability below which junction confirmation cannot realistically reach `MIN_CALL_PROB`.
+pub const MIN_JUNCTION_TEST_PROB: f64 = 0.10;
 
-/// Logistic model of the probability that an allele is right, from its supporting fragments per
-/// haploid depth, its log-likelihood margin over alleles of other lengths, and its length in reads.
-/// Fitted on HG002 chr19 and chr20.
-fn call_probability(support: f64, margin: f64, len: f64) -> f64 {
-    let z = -3.51 + 1.54 * (15.0 * support).ln_1p() + 0.28 * margin.max(0.0).ln_1p() - 1.21 * len.ln();
-    1.0 / (1.0 + (-z).exp())
+fn signed_ln1p(x: f64) -> f64 {
+    x.abs().ln_1p().copysign(x)
+}
+
+/// Depth-normalized binomial log-likelihood ratio of uniquely mapped alternate vs reference
+/// junction fragments (H1: 0.45 alt fraction vs H0: 0.05 error). Zero when both counts are zero.
+fn junction_llr(unique_alt: usize, reference: usize, hap_depth: f64) -> f64 {
+    const LN_ALT: f64 = 2.197_224_577; // ln(0.45 / 0.05)
+    const LN_REF: f64 = -0.546_543_706; // ln(0.55 / 0.95)
+    let raw = unique_alt as f64 * LN_ALT + reference as f64 * LN_REF;
+    signed_ln1p(raw / (hap_depth / 15.0).max(0.5))
+}
+
+impl RepeatCall {
+    /// Logistic model of the probability that a repeat allele is right, from its supporting fragments
+    /// per haploid depth, signed log-likelihood margin over rival lengths, length in reads, unexplained
+    /// local fragments per haploid depth, junction confirmation, variant type, and genotype.
+    /// Fitted on HG002 chr19 and chr20.
+    pub fn probability(&self, svlen: i64, read_len: i64, junction: Option<(usize, usize)>) -> f64 {
+        let hd = self.hap_depth.max(1.0);
+        let ln_sup = (15.0 * self.support as f64 / hd).ln_1p();
+        let m_sgn = signed_ln1p(self.margin);
+        let ln_len = (svlen.abs().max(1) as f64 / read_len.max(1) as f64).ln();
+        let unexp_dp = (self.unexplained as f64 / hd).ln_1p();
+        let j_llr = junction.map_or(0.0, |(u, r)| junction_llr(u, r, hd));
+        let z = -2.44
+            + 1.01 * ln_sup
+            + 0.20 * m_sgn
+            - 0.81 * ln_len
+            - 0.42 * unexp_dp
+            + 0.34 * j_llr
+            + 0.91 * (svlen < 0) as u8 as f64
+            + 0.89 * (self.gt == "1/1") as u8 as f64;
+        1.0 / (1.0 + (-z).exp())
+    }
 }
 
 /// Longest repeat assembled as one locus.
@@ -910,6 +947,8 @@ pub fn call_repeat_locus(
         x.signum() == y.signum() && (x - y).abs() * 10 <= x.abs().max(y.abs()) && a.off.abs_diff(b.off) <= loc.core.1 - loc.core.0 + 50
     };
     let total = |h: &HapScore, i: usize| h.frag_l[i][0] + h.frag_l[i][1];
+    let unexplained = model.unexplained(&asm.haps[0].score, &asm.haps[1].score);
+    let core = (loc.win_start + loc.core.0 as i64, loc.win_start + loc.core.1 as i64);
     let mut out: Vec<AssembledSv> = Vec::new();
     for side in 0..2 {
         let (hap, score, other) = (&asm.haps[side].seq, &asm.haps[side].score, &asm.haps[1 - side].score);
@@ -930,13 +969,24 @@ pub fn call_repeat_locus(
                 .count();
             // Best explored pair without an allele of similar length
             let len_change = hap.len() as i64 - n as i64;
+            let sv_net = net(sv);
             let rival = asm
                 .explored
                 .iter()
-                .filter(|(d, _)| !d.iter().any(|x| (x - len_change).abs() as f64 <= 0.3 * net(sv).abs() as f64))
+                .filter(|(d, _)| !d.iter().any(|x| (x - len_change).abs() as f64 <= 0.3 * sv_net.abs() as f64))
                 .map(|x| x.1)
                 .fold(asm.explored[0].1, f64::max);
             let margin = asm.loglik - rival;
+            let mut call = RepeatCall {
+                gt: if hom { "1/1" } else { "0/1" },
+                support,
+                hap_depth,
+                unexplained,
+                core,
+                margin,
+                prob: 0.0,
+            };
+            call.prob = call.probability(sv_net, profile.read_len, None);
             out.push(AssembledSv {
                 tid,
                 pos: loc.win_start + sv.off as i64,
@@ -948,12 +998,7 @@ pub fn call_repeat_locus(
                 mean_mapq: 60.0,
                 score_gain: 0,
                 is_long_local_repeat_ins: false,
-                repeat: Some(RepeatCall {
-                    gt: if hom { "1/1" } else { "0/1" },
-                    support,
-                    margin,
-                    prob: call_probability(support as f64 / hap_depth, margin, net(sv).abs() as f64 / profile.read_len as f64),
-                }),
+                repeat: Some(call),
             });
         }
     }
@@ -1043,5 +1088,27 @@ mod tests {
         let refs: Vec<&LocalRead> = reads.iter().collect();
         let loc = RepeatLocus { win_start: 0, ref_win: &refw, core: (FLANK, FLANK + 315) };
         assert!(call_repeat_locus(0, &loc, &refs, &SampleProfile::default()).is_empty());
+    }
+
+    #[test]
+    fn test_call_probability_respects_signed_margin_unexplained_and_junction() {
+        let p = |margin, unexplained, junc| {
+            let r = RepeatCall {
+                gt: "0/1",
+                support: 10,
+                hap_depth: 15.0,
+                unexplained,
+                core: (0, 100),
+                margin,
+                prob: 0.0,
+            };
+            r.probability(100, 150, junc)
+        };
+        assert!(p(-3.0, 10, None) < p(0.0, 10, None));
+        assert!(p(0.0, 10, None) < p(10.0, 10, None));
+        assert!(p(5.0, 60, None) < p(5.0, 5, None));
+        assert!((p(5.0, 10, Some((0, 0))) - p(5.0, 10, None)).abs() < 1e-12);
+        assert!(p(5.0, 10, Some((0, 30))) < p(5.0, 10, Some((0, 0))));
+        assert!(p(5.0, 10, Some((12, 12))) > p(5.0, 10, Some((0, 0))));
     }
 }

@@ -12,7 +12,7 @@ mod vcf;
 
 use crate::cluster::{
     call_contig_candidates, cluster_pairs_and_merge, cluster_splits, drop_chained_pairs,
-    prefer_recruited_insertions, reconstruct_templated_insertions, report_tandem_copies,
+    reconstruct_templated_insertions, report_tandem_copies, resolve_overlapping_calls,
 };
 use crate::evidence::{extract_evidence, read_margin, ChunkEvidence};
 use crate::filter::filter_and_genotype;
@@ -312,7 +312,7 @@ fn main() {
         cfg.threads,
     )
     .expect("junction test failed");
-    prefer_recruited_insertions(&mut all_cands);
+    resolve_overlapping_calls(&mut all_cands);
     drop_chained_pairs(&mut all_cands, &profile);
     report_tandem_copies(&mut all_cands, &contigs, &fasta);
 

@@ -1,7 +1,7 @@
 use crate::assemble::{assemble_opposing_clip_indels, build_ins_consensus};
 use crate::evidence::{ChunkEvidence, Dir, DiscPair, IndelEv, SplitEv};
 use crate::hts::{revcomp, FastaReader};
-use crate::repeat_asm::{repeat_interval, RepeatCall, MAX_CORE, MIN_CALL_PROB};
+use crate::repeat_asm::{repeat_interval, RepeatCall, MAX_CORE};
 use crate::stats::SampleProfile;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -676,27 +676,7 @@ pub fn call_contig_candidates(
         }
     }
 
-    // Alleles from repeat assembly replace indel candidates around them. With a matched normal,
-    // only drop candidates representing the same allele so a distinct somatic indel near a germline
-    // repeat is preserved for the junction test.
     let mut out = dedup_candidates(cands);
-    out.retain(|c| {
-        !matches!(c.svtype, SvType::Ins | SvType::Del | SvType::Dup)
-            || c.svlen.abs() > MAX_CORE as i64
-            || !repeat_svs.iter().any(|a| {
-                if !a.repeat.as_ref().is_some_and(|r| r.prob >= MIN_CALL_PROB) {
-                    return false;
-                }
-                if profile.germline {
-                    (a.pos - c.pos1).abs() < 500
-                } else {
-                    let net = a.alt_seq.len() as i64 - a.ref_seq.len() as i64;
-                    (net > 0) == (c.svtype != SvType::Del)
-                        && (a.pos - c.pos1).abs() <= 300
-                        && (net.abs() - c.svlen.abs()).abs() * 5 <= net.abs().max(c.svlen.abs())
-                }
-            })
-    });
     out.extend(repeat_svs.into_iter().map(|a| {
         let net = a.alt_seq.len() as i64 - a.ref_seq.len() as i64;
         SvCandidate {
@@ -716,19 +696,133 @@ pub fn call_contig_candidates(
     out
 }
 
-/// Drop other passing insertions within 50 bp of a passing one resolved from recruited mates.
-/// `cands` must be sorted by position.
-pub fn prefer_recruited_insertions(cands: &mut Vec<SvCandidate>) {
-    let recruited: Vec<(i32, i64)> = cands
+/// Deduplicate passing repeat-assembly calls emitted for the same allele by distinct repeat cores
+/// within 50 bp, greedily keeping higher-(prob, support) calls first (order-independent; distinct
+/// diploid alleles within the same core are preserved).
+fn dedup_overlapping_repeat_cores(cands: &mut Vec<SvCandidate>) {
+    let mut order: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.filter == "PASS" && c.repeat.is_some()).then_some(i))
+        .collect();
+    order.sort_by(|&a, &b| {
+        let ra = cands[a].repeat.as_ref().unwrap();
+        let rb = cands[b].repeat.as_ref().unwrap();
+        rb.prob
+            .total_cmp(&ra.prob)
+            .then_with(|| rb.support.cmp(&ra.support))
+            .then_with(|| a.cmp(&b))
+    });
+    let mut kept: Vec<usize> = Vec::with_capacity(order.len());
+    let mut drop_rep = vec![false; cands.len()];
+    for i in order {
+        let ci = &cands[i];
+        let ri = ci.repeat.as_ref().unwrap();
+        let conflict = kept.iter().any(|&k| {
+            let ck = &cands[k];
+            let rk = ck.repeat.as_ref().unwrap();
+            ck.tid1 == ci.tid1
+                && (ck.pos1 - ci.pos1).abs() <= 50
+                && rk.core != ri.core
+                && ck.svtype == ci.svtype
+                && (ck.svlen - ci.svlen).abs() * 5 <= ck.svlen.abs().max(ci.svlen.abs())
+        });
+        if conflict {
+            drop_rep[i] = true;
+        } else {
+            kept.push(i);
+        }
+    }
+    let mut idx = 0;
+    cands.retain(|_| {
+        let keep = !drop_rep[idx];
+        idx += 1;
+        keep
+    });
+}
+
+/// Arbitrate overlapping passing calls across callers after junction calibration:
+/// 1. Passing recruited insertions supersede nearby/same-core INS and local DUP calls (always
+///    within 50 bp or when homozygous 1/1, otherwise requiring compatible length to preserve
+///    compound hets), homozygous 1/1 recruited insertions supersede conflicting repeat DELs, and
+///    BND/INV breakends whose supporting fragments come from a recruited insertion are dropped.
+/// 2. Identical/near-identical passing repeat alleles emitted by distinct repeat cores within 50 bp
+///    keep only the higher-probability call (preserving distinct diploid alleles within one core).
+/// 3. Passing repeat-assembly calls supersede non-repeat, non-recruited indel candidates around them.
+/// `cands` must be sorted by `(tid1, pos1)`.
+pub fn resolve_overlapping_calls(cands: &mut Vec<SvCandidate>) {
+    // 1. Recruited insertions vs nearby INS/DUP, conflicting 1/1 repeat DEL, and shared-frag BND/INV
+    let recruited: Vec<SvCandidate> = cands
         .iter()
         .filter(|c| c.recruited_gt.is_some() && c.filter == "PASS")
-        .map(|c| (c.tid1, c.pos1))
+        .cloned()
+        .collect();
+    let matches_recruited = |tid: i32, lo: i64, hi: i64, pred: &dyn Fn(&SvCandidate) -> bool| {
+        let idx = recruited.partition_point(|r| (r.tid1, r.pos1) < (tid, lo));
+        recruited[idx..]
+            .iter()
+            .take_while(|r| r.tid1 == tid && r.pos1 <= hi)
+            .any(pred)
+    };
+    cands.retain(|c| {
+        if c.filter != "PASS" || c.recruited_gt.is_some() {
+            return true;
+        }
+        let span = |r: Option<&RepeatCall>| match r {
+            Some(r) => ((c.pos1 - 300).min(r.core.0 - 50), (c.pos1 + 300).max(r.core.1 + 50)),
+            None => (c.pos1 - 300, c.pos1 + 300),
+        };
+        match c.svtype {
+            SvType::Ins | SvType::Dup if c.svtype == SvType::Ins || c.svlen.abs() <= MAX_CORE as i64 => {
+                let (lo, hi) = span(c.repeat.as_ref());
+                let clen = c.svlen.abs();
+                !matches_recruited(c.tid1, lo, hi, &|r| {
+                    r.gt == "1/1"
+                        || (r.pos1 - c.pos1).abs() <= 50
+                        || clen.min(r.svlen.abs()) * 2 >= clen.max(r.svlen.abs())
+                })
+            }
+            SvType::Del if c.repeat.is_some() => {
+                let (lo, hi) = span(c.repeat.as_ref());
+                !matches_recruited(c.tid1, lo, hi, &|r| r.gt == "1/1")
+            }
+            SvType::Bnd | SvType::Inv if !c.frags.is_empty() => {
+                let explained_by = |r: &SvCandidate| {
+                    let shared = c.frags.iter().filter(|q| r.frags.binary_search(q).is_ok()).count();
+                    shared * 2 >= c.frags.len()
+                };
+                !matches_recruited(c.tid1, c.pos1 - 50, c.pos1 + 50, &explained_by)
+                    && !matches_recruited(c.tid2, c.pos2 - 50, c.pos2 + 50, &explained_by)
+            }
+            _ => true,
+        }
+    });
+
+    // 2. Deduplicate passing repeat calls emitted for the same allele by overlapping repeat cores
+    dedup_overlapping_repeat_cores(cands);
+
+    // 3. Passing repeat-assembly calls supersede non-repeat, non-recruited indels around them
+    let repeats: Vec<(i32, i64, i64, i64)> = cands
+        .iter()
+        .filter_map(|c| {
+            let r = c.repeat.as_ref().filter(|_| c.filter == "PASS")?;
+            Some((c.tid1, c.pos1, r.core.0, r.core.1))
+        })
         .collect();
     cands.retain(|c| {
-        let next = recruited.partition_point(|&r| r < (c.tid1, c.pos1 - 50));
-        c.svtype != SvType::Ins
+        if c.filter != "PASS"
+            || c.repeat.is_some()
             || c.recruited_gt.is_some()
-            || !recruited.get(next).is_some_and(|r| r.0 == c.tid1 && r.1 <= c.pos1 + 50)
+            || !matches!(c.svtype, SvType::Ins | SvType::Del | SvType::Dup)
+            || c.svlen.abs() > MAX_CORE as i64
+        {
+            return true;
+        }
+        let lo = repeats.partition_point(|&(t, p, _, _)| (t, p) < (c.tid1, c.pos1 - MAX_CORE as i64));
+        !repeats[lo..]
+            .iter()
+            .take_while(|&&(t, p, _, _)| t == c.tid1 && p <= c.pos1 + MAX_CORE as i64)
+            .any(|&(_, rp, cs, ce)| (rp - c.pos1).abs() < 500 || (c.pos1 >= cs && c.pos1 <= ce))
     });
 }
 
@@ -1467,21 +1561,77 @@ mod tests {
 
     #[test]
     fn test_recruited_insertion_replaces_neighbours_only_when_it_passes() {
-        let ins = |pos1, recruited_gt, filter| SvCandidate {
+        let ins = |pos1, svlen, recruited_gt: Option<&'static str>, filter| SvCandidate {
             pos1,
+            svlen,
             svtype: SvType::Ins,
+            gt: recruited_gt.unwrap_or("0/1"),
             recruited_gt,
             filter,
             ..Default::default()
         };
         let mut cands = vec![
-            ins(970, None, "PASS"),
-            ins(1000, Some("0/1"), "PASS"),
-            ins(1100, None, "PASS"),
-            ins(5000, Some("0/1"), "LOW_VAF"),
-            ins(5010, None, "PASS"),
+            ins(970, 500, None, "PASS"),              // within 50bp of 0/1 recruited -> dropped
+            ins(1000, 100, Some("0/1"), "PASS"),
+            ins(1150, 120, None, "PASS"),             // within 300bp, compatible len -> dropped
+            ins(1200, 600, None, "PASS"),             // within 300bp, distinct len (compound het) -> kept
+            ins(5000, 100, Some("0/1"), "LOW_VAF"),
+            ins(5010, 100, None, "PASS"),             // recruited did not pass -> kept
         ];
-        prefer_recruited_insertions(&mut cands);
-        assert_eq!(cands.iter().map(|c| c.pos1).collect::<Vec<_>>(), [1000, 1100, 5000, 5010]);
+        resolve_overlapping_calls(&mut cands);
+        assert_eq!(cands.iter().map(|c| c.pos1).collect::<Vec<_>>(), [1000, 1200, 5000, 5010]);
+    }
+
+    #[test]
+    fn test_arbitration_dedups_overlapping_cores_and_recruited_conflicts() {
+        let rep = |pos1, svtype, svlen, core, prob| SvCandidate {
+            pos1,
+            svtype,
+            svlen,
+            repeat: Some(RepeatCall {
+                gt: "0/1",
+                support: 10,
+                hap_depth: 15.0,
+                unexplained: 5,
+                core,
+                margin: 10.0,
+                prob,
+            }),
+            ..Default::default()
+        };
+        let mut cands = vec![
+            // Passing 1/1 recruited INS drops local DUP, repeat DEL, and shared-frag BND,
+            // while keeping large DUP and an independent-frag BND.
+            SvCandidate {
+                pos1: 1000, svtype: SvType::Ins, svlen: 300, gt: "1/1", recruited_gt: Some("1/1"),
+                frags: vec![1, 2, 3, 4], ..Default::default()
+            },
+            SvCandidate { pos1: 1000, svtype: SvType::Dup, svlen: 300, ..Default::default() },
+            SvCandidate { pos1: 1000, svtype: SvType::Dup, svlen: 10_000, ..Default::default() },
+            SvCandidate { pos1: 1005, tid2: 1, pos2: 9000, svtype: SvType::Bnd, frags: vec![1, 2, 3], ..Default::default() },
+            SvCandidate { pos1: 1006, tid2: 1, pos2: 9500, svtype: SvType::Bnd, frags: vec![91, 92, 93], ..Default::default() },
+            rep(1150, SvType::Del, -100, (950, 1200), 0.7),
+            // Chain A(100, p=0.5), C(85, p=0.4), B(115, p=0.9): regardless of input order,
+            // B drops A, so A must not drop C!
+            rep(5000, SvType::Ins, 100, (4800, 5050), 0.50),
+            rep(5000, SvType::Ins, 85, (4950, 5250), 0.40),
+            rep(5000, SvType::Ins, 115, (4900, 5200), 0.90),
+            // Two distinct diploid alleles from the SAME repeat core both survive
+            rep(8000, SvType::Ins, 100, (7900, 8200), 0.80),
+            rep(8000, SvType::Ins, 110, (7900, 8200), 0.70),
+            // Non-repeat DEL near a passing repeat call is superseded
+            SvCandidate { pos1: 8100, svtype: SvType::Del, svlen: -80, ..Default::default() },
+        ];
+        resolve_overlapping_calls(&mut cands);
+        let kept: Vec<(i64, SvType, i64)> = cands.iter().map(|c| (c.pos1, c.svtype, c.svlen)).collect();
+        assert_eq!(kept, vec![
+            (1000, SvType::Ins, 300),
+            (1000, SvType::Dup, 10_000),
+            (1006, SvType::Bnd, 0),
+            (5000, SvType::Ins, 85),
+            (5000, SvType::Ins, 115),
+            (8000, SvType::Ins, 100),
+            (8000, SvType::Ins, 110),
+        ]);
     }
 }
