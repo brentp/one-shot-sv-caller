@@ -11,9 +11,9 @@ Of the smaller repeat INS, 104 have no call within 1 kb; the same holds for 66 o
 - [ ] src/local_asm.rs: reads reaching beyond the +-300 bp reference window make reference sequence look inserted (461 unsupported COLO829 calls). Clip them or widen the reference; affects tumor-only and germline precision.
 - [ ] (whole-genome run pending, branch wip/vw) Idea W: let the junction test overrule indirect filters and recount weak candidates. Slices: 64 of 68 events with 2 FPs around the truth; 53 with 19 FPs around the baseline calls.
 - [ ] Repeat insertions whose middle has almost no reads (C-rich or purine-only): size them from fragment lengths in a separate caller that runs only when assembly finds nothing.
-- [ ] Long insertions, next: extend contigs across homopolymers and microsatellites with gapped placement; tell Alu copies apart at contig tips by pair linkage; open sites from anchors alone (16 non-repeat misses on chr19+20).
+- [ ] (in progress) Idea Y: long insertions, next: extend contigs across homopolymers and microsatellites with gapped placement; tell Alu copies apart at contig tips by pair linkage; open sites from anchors alone (16 non-repeat misses on chr19+20).
 - [ ] Robustness: a 1% change of estimated depth or insert size moves chr21+22 recall by 1.1 points. Find which step of the repeat search flips, and make it stable.
-- [ ] Run time: profile the insertion rounds and the repeat search; 25 Mb chunks balance threads poorly.
+- [ ] (in progress) Idea X: run time. Profile the insertion rounds and the repeat search; 25 Mb chunks balance threads poorly.
 
 Lesson from Idea S (386 missed repeat events under 250 bp without a call, chr19+20): search never finds the likelier truth pair 134, likelihood
 prefers a wrong pair 117, probability below 0.4 87, activation only 23. A perfect search gives about 50% recall at 80% precision at these loci.
