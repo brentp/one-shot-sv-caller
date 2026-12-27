@@ -1,6 +1,7 @@
 use crate::assemble::{assemble_opposing_clip_indels, build_ins_consensus};
 use crate::evidence::{ChunkEvidence, Dir, DiscPair, IndelEv, SplitEv};
 use crate::hts::{revcomp, FastaReader};
+use crate::repeat_asm::{RepeatCall, MAX_CORE, MIN_CALL_PROB};
 use crate::stats::SampleProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -48,6 +49,8 @@ pub struct SvCandidate {
     pub is_long_local_repeat_ins: bool,
     /// Genotype set by the mate-recruiting insertion caller, which sees both junctions.
     pub recruited_gt: Option<&'static str>,
+    /// Set when the allele comes from diploid repeat assembly.
+    pub repeat: Option<RepeatCall>,
     pub fwd_sr: usize,
     pub rev_sr: usize,
     pub both_hi_mapq_sr: usize, // splits with min(a.mapq, b.mapq) >= 25
@@ -88,6 +91,7 @@ impl Default for SvCandidate {
             asm_validated: false,
             is_long_local_repeat_ins: false,
             recruited_gt: None,
+            repeat: None,
             fwd_sr: 0,
             rev_sr: 0,
             both_hi_mapq_sr: 0,
@@ -593,7 +597,8 @@ pub fn call_contig_candidates(
     // Integrate local DBG haplotype-assembled SVs (upgrading existing candidates with exact
     // sequence-resolved alleles and haplotype-validated support, or adding new calls).
     // Also upgrades redundant symbolic <DUP> calls when an assembled INS resolves the same tandem dup.
-    for asv in ev.assembled_svs {
+    let (repeat_svs, assembled): (Vec<_>, Vec<_>) = ev.assembled_svs.into_iter().partition(|a| a.repeat.is_some());
+    for asv in assembled {
         let net = asv.alt_seq.len() as i64 - asv.ref_seq.len() as i64;
         let svtype = if net > 0 { SvType::Ins } else { SvType::Del };
         let pos2 = if net < 0 {
@@ -669,7 +674,32 @@ pub fn call_contig_candidates(
         }
     }
 
-    dedup_candidates(cands)
+    // Alleles from repeat assembly replace indel candidates around them
+    let mut out = dedup_candidates(cands);
+    out.retain(|c| {
+        !matches!(c.svtype, SvType::Ins | SvType::Del | SvType::Dup)
+            || c.svlen.abs() > MAX_CORE as i64
+            || !repeat_svs.iter().any(|a| {
+                a.repeat.as_ref().is_some_and(|r| r.prob >= MIN_CALL_PROB) && (a.pos - c.pos1).abs() < 500
+            })
+    });
+    out.extend(repeat_svs.into_iter().map(|a| {
+        let net = a.alt_seq.len() as i64 - a.ref_seq.len() as i64;
+        SvCandidate {
+            tid1: a.tid,
+            pos1: a.pos,
+            tid2: a.tid,
+            pos2: a.pos + 1 + (-net).max(0),
+            svtype: if net > 0 { SvType::Ins } else { SvType::Del },
+            svlen: net,
+            ref_seq: a.ref_seq,
+            alt_seq: a.alt_seq,
+            asm_count: a.repeat.as_ref().map_or(0, |r| r.support),
+            repeat: a.repeat,
+            ..Default::default()
+        }
+    }));
+    out
 }
 
 /// Drop other passing insertions within 50 bp of a passing one resolved from recruited mates.

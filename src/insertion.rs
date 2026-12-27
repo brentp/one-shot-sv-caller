@@ -211,11 +211,11 @@ impl Orphans {
                 continue;
             }
             reader.seq_into(&mut seq);
-            let masked = mask_low_quality(&seq, reader.qual());
-            if complexity(&masked) >= MIN_COMPLEXITY {
+            mask_low_quality(&mut seq, reader.qual());
+            if complexity(&seq) >= MIN_COMPLEXITY {
                 let id = o.reads.len() as u32;
-                o.kmers.extend(Self::sample(&masked).map(|h| (h, id)));
-                o.reads.push(masked);
+                o.kmers.extend(Self::sample(&seq).map(|h| (h, id)));
+                o.reads.push(seq.clone());
             }
         }
         o.kmers.sort_unstable();
@@ -551,8 +551,8 @@ fn fetch_group(
         for w in here.iter().take_while(|w| w.pos == pos) {
             if w.qhash == qhash && w.is_read1 == is_read1 {
                 reader.seq_into(&mut seq);
-                let masked = mask_low_quality(&seq, reader.qual());
-                found.push((w.locus, w.mate, if w.flip { revcomp(&masked) } else { masked }));
+                mask_low_quality(&mut seq, reader.qual());
+                found.push((w.locus, w.mate, if w.flip { revcomp(&seq) } else { seq.clone() }));
             }
         }
     }

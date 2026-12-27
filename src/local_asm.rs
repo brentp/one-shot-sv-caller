@@ -1,12 +1,14 @@
 use crate::hts::{FastaReader, BAM_FMREVERSE, BAM_FREVERSE, BAM_FUNMAP};
+use crate::repeat_asm::RepeatCall;
 use crate::stats::SampleProfile;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::ops::Range;
 
 // Fast non-cryptographic FxHasher (zero external dependencies)
 #[derive(Default)]
-pub struct FxHasher(u64);
+pub(crate) struct FxHasher(u64);
 
 impl Hasher for FxHasher {
     #[inline]
@@ -25,8 +27,8 @@ impl Hasher for FxHasher {
     }
 }
 
-pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// Compact primary read buffered in the sliding window during sequential chunk scanning.
 #[derive(Debug, Clone)]
@@ -58,6 +60,8 @@ pub struct ActiveLocus {
     pub max_mapq: u8,
     pub hq_frags: Vec<u64>,
     pub all_frags: Vec<u64>,
+    /// Position the scan must pass before all reads of the assembly window are buffered.
+    pub ready_at: i64,
 }
 
 impl ActiveLocus {
@@ -74,6 +78,7 @@ impl ActiveLocus {
             max_mapq: mapq,
             hq_frags: hq,
             all_frags: vec![qhash],
+            ready_at: 0,
         }
     }
 
@@ -126,6 +131,7 @@ pub struct AssembledSv {
     pub mean_mapq: f32,
     pub score_gain: i64,
     pub is_long_local_repeat_ins: bool,
+    pub repeat: Option<RepeatCall>,
 }
 
 // ============================================================================
@@ -133,7 +139,7 @@ pub struct AssembledSv {
 // ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-struct Kmer {
+pub(crate) struct Kmer {
     w0: u64,
     w1: u64,
     w2: u64,
@@ -148,8 +154,8 @@ impl Hash for Kmer {
     }
 }
 
-struct KmerSpec {
-    k: usize,
+pub(crate) struct KmerSpec {
+    pub k: usize,
     m0: u64,
     m1: u64,
     m2: u64,
@@ -158,7 +164,7 @@ struct KmerSpec {
 }
 
 impl KmerSpec {
-    fn new(k: usize) -> Self {
+    pub fn new(k: usize) -> Self {
         debug_assert!((1..=95).contains(&k));
         let bits = k * 2;
         let m0 = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
@@ -188,7 +194,7 @@ impl KmerSpec {
     }
 
     #[inline(always)]
-    fn push_right(&self, km: Kmer, base: u64) -> Kmer {
+    pub fn push_right(&self, km: Kmer, base: u64) -> Kmer {
         let w2 = ((km.w2 << 2) | (km.w1 >> 62)) & self.m2;
         let w1 = ((km.w1 << 2) | (km.w0 >> 62)) & self.m1;
         let w0 = ((km.w0 << 2) | base) & self.m0;
@@ -196,7 +202,7 @@ impl KmerSpec {
     }
 
     #[inline(always)]
-    fn push_left(&self, km: Kmer, base: u64) -> Kmer {
+    pub fn push_left(&self, km: Kmer, base: u64) -> Kmer {
         let mut w0 = (km.w0 >> 2) | ((km.w1 & 3) << 62);
         let mut w1 = (km.w1 >> 2) | ((km.w2 & 3) << 62);
         let mut w2 = km.w2 >> 2;
@@ -213,13 +219,31 @@ impl KmerSpec {
     }
 
     #[inline(always)]
-    fn last_base(km: Kmer) -> u8 {
+    pub fn last_base(km: Kmer) -> u8 {
         b"ACGT"[(km.w0 & 3) as usize]
+    }
+
+    #[inline(always)]
+    pub fn first_code(&self, km: Kmer) -> usize {
+        let w = [km.w0, km.w1, km.w2][self.top_word as usize];
+        ((w >> self.top_shift) & 3) as usize
+    }
+
+    #[inline(always)]
+    pub fn last_code(km: Kmer) -> usize {
+        (km.w0 & 3) as usize
+    }
+
+    pub fn decode(&self, km: Kmer) -> Vec<u8> {
+        (0..self.k)
+            .rev()
+            .map(|i| b"ACGT"[(([km.w0, km.w1, km.w2][i / 32] >> (2 * (i % 32))) & 3) as usize])
+            .collect()
     }
 }
 
 #[inline(always)]
-fn base_to_2bit(b: u8) -> Option<u64> {
+pub(crate) fn base_to_2bit(b: u8) -> Option<u64> {
     match b {
         b'A' | b'a' => Some(0),
         b'C' | b'c' => Some(1),
@@ -229,7 +253,7 @@ fn base_to_2bit(b: u8) -> Option<u64> {
     }
 }
 
-fn extract_kmers_with_pos(seq: &[u8], spec: &KmerSpec) -> Vec<(usize, Kmer)> {
+pub(crate) fn extract_kmers_with_pos(seq: &[u8], spec: &KmerSpec) -> Vec<(usize, Kmer)> {
     let mut out = Vec::with_capacity(seq.len().saturating_sub(spec.k) + 1);
     let mut km = Kmer::default();
     let mut run = 0usize;
@@ -775,7 +799,7 @@ fn align_two_piece_gotoh(ref_seq: &[u8], alt_seq: &[u8]) -> Option<Vec<CigarOp>>
     if m == 0 {
         return Some(vec![CigarOp::Del(n)]);
     }
-    if n > 2400 || m > 2400 {
+    if (n + 1) * (m.abs_diff(n) + 193) > 40_000_000 {
         return None;
     }
 
@@ -1057,14 +1081,23 @@ fn left_normalize(
 
 const MIN_SV_LEN: usize = 30;
 
+/// An SV-sized difference between a haplotype and the reference window.
+pub(crate) struct HapSv {
+    pub off: usize,
+    pub ref_a: Vec<u8>,
+    pub alt_a: Vec<u8>,
+    pub ref_range: Range<usize>,
+    pub hap_range: Range<usize>,
+}
+
 /// Extract SV-sized indels (`|net| >= MIN_SV_LEN`) by aligning `alt_hap` against `ref_win[ref_start..ref_end]`.
-/// Returns `(win_offset, ref_allele, alt_allele)` left-normalized within `ref_win`.
-fn extract_svs_from_haplotype(
+/// Alleles are left-normalized within `ref_win`; ranges are as aligned.
+pub(crate) fn extract_svs_from_haplotype(
     ref_win: &[u8],
     ref_start: usize,
     ref_end: usize,
     alt_hap: &[u8],
-) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+) -> Vec<HapSv> {
     let ref_sub = &ref_win[ref_start..ref_end];
     // Fast-path: trim exact common prefix and suffix
     let min_l = ref_sub.len().min(alt_hap.len());
@@ -1084,27 +1117,25 @@ fn extract_svs_from_haplotype(
     let base_off = ref_start + pref;
 
     let mut out = Vec::new();
+    // Ranges are relative to the aligned middle part
+    let make = |r: Range<usize>, a: Range<usize>| {
+        let anchor = base_off + r.start - 1;
+        let with_anchor = |s: &[u8]| [&ref_win[anchor..=anchor], s].concat();
+        let (off, ref_a, alt_a) =
+            left_normalize(ref_win, anchor, with_anchor(&ref_mid[r.clone()]), with_anchor(&alt_mid[a.clone()]));
+        HapSv {
+            off,
+            ref_a,
+            alt_a,
+            ref_range: base_off + r.start..base_off + r.end,
+            hap_range: pref + a.start..pref + a.end,
+        }
+    };
     // Simple exact indel fast path
-    if ref_mid.is_empty() && alt_mid.len() >= MIN_SV_LEN {
-        if base_off == 0 {
-            return out;
+    if ref_mid.is_empty() || alt_mid.is_empty() {
+        if ref_mid.len().max(alt_mid.len()) >= MIN_SV_LEN && base_off > 0 {
+            out.push(make(0..ref_mid.len(), 0..alt_mid.len()));
         }
-        let anchor = base_off - 1;
-        let ref_a = vec![ref_win[anchor]];
-        let mut alt_a = Vec::with_capacity(1 + alt_mid.len());
-        alt_a.push(ref_win[anchor]);
-        alt_a.extend_from_slice(alt_mid);
-        out.push(left_normalize(ref_win, anchor, ref_a, alt_a));
-        return out;
-    }
-    if alt_mid.is_empty() && ref_mid.len() >= MIN_SV_LEN {
-        if base_off == 0 {
-            return out;
-        }
-        let anchor = base_off - 1;
-        let ref_a = ref_win[anchor..base_off + ref_mid.len()].to_vec();
-        let alt_a = vec![ref_win[anchor]];
-        out.push(left_normalize(ref_win, anchor, ref_a, alt_a));
         return out;
     }
 
@@ -1155,14 +1186,7 @@ fn extract_svs_from_haplotype(
                 let net = a_len.abs_diff(r_len);
                 // Require SV-sized net indel and reject messy complex replacements
                 if net >= MIN_SV_LEN && r_len.min(a_len) <= 30 && base_off + r0 > 0 {
-                    let anchor = base_off + r0 - 1;
-                    let mut ref_a = Vec::with_capacity(1 + r_len);
-                    ref_a.push(ref_win[anchor]);
-                    ref_a.extend_from_slice(&ref_mid[r0..r_pos]);
-                    let mut alt_a = Vec::with_capacity(1 + a_len);
-                    alt_a.push(ref_win[anchor]);
-                    alt_a.extend_from_slice(&alt_mid[a0..a_pos]);
-                    out.push(left_normalize(ref_win, anchor, ref_a, alt_a));
+                    out.push(make(r0..r_pos, a0..a_pos));
                 }
                 idx = end_idx;
             }
@@ -1693,6 +1717,7 @@ fn validate_sv_against_reads(
         mean_mapq,
         score_gain,
         is_long_local_repeat_ins,
+        repeat: None,
     })
 }
 
@@ -1784,7 +1809,7 @@ pub fn assemble_locus_with_ref(
         let mut extracted: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
         for alt_hap in &asm.alt_paths {
             let svs = extract_svs_from_haplotype(ref_win, asm.ref_start, asm.ref_end, alt_hap);
-            for (sv_off, ref_a, alt_a) in svs {
+            for HapSv { off: sv_off, ref_a, alt_a, .. } in svs {
                 let net = (alt_a.len() as i64 - ref_a.len() as i64).abs();
                 if net < 30 {
                     continue;

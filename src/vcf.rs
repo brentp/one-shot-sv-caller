@@ -35,6 +35,7 @@ const VCF_HEADER_BODY: &str = "\
 ##INFO=<ID=CIG,Number=1,Type=Integer,Description=\"Intra-read CIGAR indel fragment support\">
 ##INFO=<ID=CLIP,Number=1,Type=Integer,Description=\"Opposing soft-clip read support\">
 ##INFO=<ID=ASM,Number=1,Type=Integer,Description=\"Local DBG assembly haplotype-validated fragment support\">
+##INFO=<ID=MARGIN,Number=1,Type=Integer,Description=\"Log-likelihood ratio of a repeat allele over alleles of other lengths\">
 ##INFO=<ID=VAF,Number=1,Type=Float,Description=\"Estimated variant allele fraction\">
 ##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Imprecise structural variation\">
 ##INFO=<ID=RECRUITED,Number=0,Type=Flag,Description=\"Insertion assembled from mates recruited genome-wide\">
@@ -72,18 +73,26 @@ pub fn write_vcf(
         id_counter += 1;
         let c1 = &contigs[c.tid1 as usize].0;
         let c2 = &contigs[c.tid2 as usize].0;
-        let alt_supp = c.total_support();
-        let qual = (alt_supp * 15).min(999);
+        let (alt_supp, qual) = match &c.repeat {
+            Some(r) => (r.support, (-10.0 * (1.0 - r.prob).max(1e-9).log10()).round() as usize),
+            None => (c.total_support(), (c.total_support() * 15).min(999)),
+        };
         let imp = match (c.imprecise, c.recruited_gt) {
             (true, _) => ";IMPRECISE",
             (_, Some(_)) => ";RECRUITED",
             _ => "",
         };
-        let base_info = format!(
-            "SR={};PE={};CIG={};CLIP={};ASM={};VAF={:.3}{}",
-            c.sr_count, c.pe_count, c.cigar_count, c.clip_count, c.asm_count, c.vaf, imp
-        );
-        let fmt = format!("{}:{},{}:{}", c.gt, c.ref_reads, alt_supp, c.local_dp.max(alt_supp));
+        let (base_info, fmt) = match &c.repeat {
+            // Fragments are weighed jointly on both haplotypes, so there are no reference counts
+            Some(r) => (format!("ASM={alt_supp};MARGIN={:.0}", r.margin), format!("{}:.,{alt_supp}:.", c.gt)),
+            None => (
+                format!(
+                    "SR={};PE={};CIG={};CLIP={};ASM={};VAF={:.3}{}",
+                    c.sr_count, c.pe_count, c.cigar_count, c.clip_count, c.asm_count, c.vaf, imp
+                ),
+                format!("{}:{},{}:{}", c.gt, c.ref_reads, alt_supp, c.local_dp.max(alt_supp)),
+            ),
+        };
 
         match c.svtype {
             SvType::Del => {

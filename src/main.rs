@@ -5,6 +5,7 @@ mod filter;
 mod hts;
 mod insertion;
 mod local_asm;
+mod repeat_asm;
 mod stats;
 mod vcf;
 
@@ -177,8 +178,9 @@ fn main() {
         "[ossv] Profiling sample library across {} target region(s)...",
         target_regions.len()
     );
-    let profile = SampleProfile::estimate(&cfg.bam, &cfg.ref_fa, &target_regions)
+    let mut profile = SampleProfile::estimate(&cfg.bam, &cfg.ref_fa, &target_regions)
         .expect("sample profiling failed");
+    profile.germline = cfg.normal.is_none();
     eprintln!(
         "[ossv] Profile: read_len={}, depth={:.1}x, isize_med={:.0}, isize_sd={:.0}, isize_max={}",
         profile.read_len, profile.mean_depth, profile.isize_median, profile.isize_sd, profile.isize_max

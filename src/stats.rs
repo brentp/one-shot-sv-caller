@@ -10,6 +10,8 @@ pub struct SampleProfile {
     pub isize_sd: f64,
     pub isize_max: i64,
     pub mean_depth: f64,
+    /// Call diploid germline alleles; false when a matched normal is given.
+    pub germline: bool,
 }
 
 impl Default for SampleProfile {
@@ -20,6 +22,7 @@ impl Default for SampleProfile {
             isize_sd: 90.0,
             isize_max: 950,
             mean_depth: 30.0,
+            germline: true,
         }
     }
 }
@@ -131,7 +134,13 @@ impl SampleProfile {
             isize_sd,
             isize_max,
             mean_depth,
+            germline: true,
         })
+    }
+
+    /// Flank that contains the mates of reads at the edge of a repeat.
+    pub fn repeat_flank(&self) -> i64 {
+        (self.isize_median + 4.0 * self.isize_sd) as i64
     }
 
     pub fn min_sr_support(&self) -> usize {

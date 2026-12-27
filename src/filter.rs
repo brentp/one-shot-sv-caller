@@ -5,6 +5,7 @@ use crate::hts::{
     BAM_FQCFAIL, BAM_FREAD1, BAM_FREVERSE, BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP,
     CIGAR_D, CIGAR_EQ, CIGAR_I, CIGAR_M, CIGAR_N, CIGAR_S, CIGAR_X,
 };
+use crate::repeat_asm::MIN_CALL_PROB;
 use crate::stats::SampleProfile;
 use std::collections::HashMap;
 
@@ -644,6 +645,12 @@ pub fn filter_and_genotype(
     }
 
     for (idx, c) in cands.iter_mut().enumerate() {
+        // Alleles from repeat assembly are already genotyped against all local fragments
+        if let Some(r) = &c.repeat {
+            c.gt = r.gt;
+            c.filter = if r.prob < MIN_CALL_PROB { "LOW_REPEAT_PROB" } else { "PASS" };
+            continue;
+        }
         let abs_len = c.svlen.abs();
         if matches!(c.svtype, SvType::Del | SvType::Ins | SvType::Dup) && abs_len < 30 {
             c.filter = "MIN_SIZE";
