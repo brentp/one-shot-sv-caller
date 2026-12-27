@@ -26,4 +26,5 @@ Held-out chr18 at `df9331e`: 82.41% precision, 40.72% recall and 54.51% F1 (`06c
 On a second HG002 library (chr21+22) the same build scores 75.20% precision, 44.04% recall and 55.55% F1.
 Insertions of 250 bp or more in tandem repeats are the largest remaining class of missed calls.
 
-Whole-genome COLO829 tumor-normal and tumor-only scores are pending. Somatic accuracy remains unknown.
+COLO829 tumor-normal at `06c5ce6`: 2.52% precision and 72.06% recall (49 of 68 events). Most of the 1,899 false positives are
+assembled indels under 500 bp, so somatic calls are not usable yet. The tumor-only score is pending.

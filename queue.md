@@ -9,7 +9,7 @@ Of the smaller repeat INS, 104 have no call within 1 kb; the same holds for 66 o
 - [ ] (in progress) Idea S: repeat loci under 250 bp with no call. Find the stage that loses them (activation, window, proposal, likelihood) and fix the largest.
 - [ ] (in progress) Idea T: truncated repeat alleles. Passing calls that are too short for the true insertion are 35 of 83 chr20 and 32 of 134 chr19 FPs. Find evidence inside FragModel that an allele is incomplete.
 - [ ] Scan the whole genome for reads carrying k-mers of missed long repeat alleles, to learn whether those reads exist elsewhere, before building any recruitment by k-mer.
-- [ ] Idea F (remaining): haplotype-aware matched-normal filtering for COLO829-TN only
+- [ ] (in progress) Idea U: test the called allele in the matched normal. The current check counts nearby CIGAR indels and clips only, so germline alleles in repeats pass as somatic (1899 FPs, 2.52% precision, 72.06% recall on COLO829-TN).
 - [ ] One-sided insertion sites: clips on only one flank are never tried (at least 4 missed chr20 loci).
 - [ ] Second bounded round of mate recruitment for partial insertions over 1 kb.
 
