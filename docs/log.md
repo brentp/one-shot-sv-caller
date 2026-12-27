@@ -10,3 +10,4 @@ b427d95,REJECTED: Regional discordant mate recruitment recovered one truth event
 4026995,REJECTED: Sequence-resolved tandem duplications added a false positive without recall gain and risk losing the second breakend,70.21,18.45,HG002
 eb972a7,REJECTED: Capped diploid read likelihoods gained only 0.17 points of recall and showed insertion length bias,70.45,18.62,HG002
 fdc6a72,REJECTED: Extending both insertion flanks from a single seed pair left pooled scores unchanged,70.45,18.45,HG002
+6de9a49,REJECTED: Preassembly repeat depth and fragment spans added false positives without recall gain,69.97,18.45,HG002
