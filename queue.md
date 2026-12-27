@@ -1,21 +1,22 @@
 # ossv Idea Queue
 
-Counter restarted at 0 after 06c5ce6 (round 2). Last gain: a686be0 (Idea V). Failed ideas since: 1.
+Counter restarted at 0 after 06c5ce6 (round 2). Last gain: 42f2f5c (Ideas U+W+Z: junction test & allele-aware normal check; COLO829-TN chr20 P 4.62% -> 50.00%). Failed ideas since: 0.
 
-Missed chr20 truth at df9331e (about 458 of 802): tandem repeat INS 322, tandem repeat DEL 88, other INS 30, other DEL 12,
-mobile elements 6. Of the missed repeat INS, 175 are at least 250 bp: 66 have a passing call that is too short, 106 have none.
-Of the smaller repeat INS, 104 have no call within 1 kb; the same holds for 66 of the 88 repeat DEL.
+Fast evaluation protocol (per user directive):
+- Germline (HG002): 30x BAM (`/media/brentp/external4tb/workspace/hg002-30x/input/HG002.novaseq.pcr-free.30x.dedup.grch38.bam`), `chr19+20` dev (75.57% P / 48.88% R at 42f2f5c), `chr21+22` gate (74.27% P / 45.69% R at 42f2f5c).
+- Somatic (COLO829): single chromosome `chr20` (6 events: 4 DEL + 2 BND), TN (50.00% P / 50.00% R, 3 TP / 3 FP at 42f2f5c) and TO (0.47% P / 66.67% R, 4 TP / 854 FP at 42f2f5c).
 
-- [ ] (whole-genome run pending, branch wip/all) Idea U: test the called allele in the matched normal. On slices around the baseline calls FPs fall from 1899 to 26 with all 49 events kept.
-- [ ] Use the count of fragments crossing each point of an allele inside the repeat search, to choose where to keep extending a haplotype. As a filter afterwards it is redundant (Idea T).
-- [ ] src/local_asm.rs: reads reaching beyond the +-300 bp reference window make reference sequence look inserted (461 unsupported COLO829 calls). Clip them or widen the reference; affects tumor-only and germline precision.
-- [ ] (whole-genome run pending, branch wip/all) Idea W: let the junction test overrule indirect filters and recount weak candidates. Slices: 64 of 68 events with 2 FPs around the truth; 53 with 19 FPs around the baseline calls.
+HG002 30x BAM chr19+20 error breakdown at 9a71e2d (251 FPs, 914 FNs):
+- FPs: 178 from repeat_asm (128 INS, 50 DEL; 107 have MARGIN < 5, 26 have MARGIN < 0); 38 from insertion_recruited; 30 duplicate/overlapping calls at already-called truth loci; 152 at true SV loci with wrong size/seq.
+- FNs: 666 INS (117 of 50-99bp, 183 of 100-249bp, 217 of 250-999bp, 149 of 1000+bp), 248 DEL (96 of 50-99bp, 83 of 100-249bp, 51 of 250-999bp, 18 of 1000+bp).
+
+- [~] (in progress: Idea AA) Repeat-allele probability calibration (junction confirmation + signed negative margin) and cross-caller / same-locus deduplication (repeat_asm vs insertion_recruited and overlapping repeat_asm alleles).
+- [~] (in progress: Idea AB) Repeat-assembly recall & sizing: crossing-fragment guidance inside repeat search + passing recruited insertion contigs as candidate proposals into repeat_asm.
+- [~] (in progress: Idea AC) COLO829 somatic recall & precision (inter-chromosomal BND handling with --region, small somatic DEL recovery in TN, large PE=0 DEL FP, STR stutter FP) + decoy faidx lookup hygiene.
 - [ ] Repeat insertions whose middle has almost no reads (C-rich or purine-only): size them from fragment lengths in a separate caller that runs only when assembly finds nothing.
 - [ ] Robustness: a 1% change of estimated depth or insert size moves chr21+22 recall by 1.1 points. Find which step of the repeat search flips, and make it stable.
-- [ ] (whole-genome run pending, branch wip/all) Idea Z: junction test in all modes. Tumor-only truth slices 59 -> 66 of 68 at an unchanged number of calls in 40 Mb of random blocks; HG002 chr21+22 73.79/41.60.
-- [ ] Pass alleles from recruited contigs to the repeat search as proposals where their novel k-mers are covered locally (repeats are the largest missed class).
 - [ ] Test finished insertion contigs for collapsed repeats by read depth on the contig.
-- [ ] Use junction confirmation as an input to the call probability of repeat alleles, not as a filter: confirmed repeat DEL are right about 90% of the time against 64%, INS 78% against 48% (chr19+20).
+- [ ] Review finding: low-VAF somatic calls (~0.10 VAF) can be marked GERMLINE by a single stray normal fragment under the 10:1 prior in src/junction.rs.
 
 Lesson from Idea Y: stalled long insertions need MAPQ-0 clipped reads placed on arbitrary copies of the element; looser site opening, linkage between
 copies, 20 rounds and one genome-wide scan for such reads all added wrong calls and no or few events.

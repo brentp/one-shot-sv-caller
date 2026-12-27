@@ -246,10 +246,18 @@ def check_normal_support(ev, normal_bam: str) -> bool:
     return False
 
 
+def touches_chrom(ev, chrom: str) -> bool:
+    if ev["kind"] == "INS" or ev["kind"] == "INV_ANY":
+        return ev["chrom"] == chrom
+    c1, _, _, c2, _, _ = ev["pair"]
+    return c1 == chrom or c2 == chrom
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("vcf", help="Input VCF from ossv")
     ap.add_argument("--mode", choices=["TN", "TO"], default="TN")
+    ap.add_argument("--chrom", default=None, help="Restrict evaluation to events touching this chromosome (e.g. 7)")
     ap.add_argument("--truth", default=TRUTH_VCF)
     ap.add_argument("--normal-bam", default=NORMAL_BAM)
     ap.add_argument("--max-normal-check", type=int, default=2000,
@@ -259,6 +267,10 @@ def main():
 
     truth = load_truth(args.truth)
     calls = load_calls(args.vcf)
+    if args.chrom is not None:
+        c = norm_chrom(args.chrom)
+        truth = [t for t in truth if touches_chrom(t, c)]
+        calls = [ev for ev in calls if touches_chrom(ev, c)]
 
     pairs = []
     for ti, tev in enumerate(truth):

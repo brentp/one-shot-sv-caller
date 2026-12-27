@@ -26,3 +26,8 @@ a686be0,Recruit reads for long insertions in up to 6 rounds and try sites with c
 06c5ce6,Baseline for tumor-only (55 of 68 events; 17396 FPs of which 14692 have support in the matched normal and 2704 do not),0.32,80.88,COLO829-TO
 3b27dab,REJECTED (below gate; +0.75 P and +0.70 R): Exact joins with incremental contig growth and sites opened by facing anchor clusters; its incremental growth halves insertion CPU and is offered to the run time work,75.04,42.30,HG002
 9a71e2d,Optimization round (tiles; faster repeat assembly; bounded insertion rounds at high depth); calls unchanged on chr21+22,74.29,41.60,HG002
+9a71e2d,Fast-eval baseline on HG002 30x BAM chr21+22 (3m59s; 481 TP-comp 167 FP 524 TP-base 625 FN),74.23,45.60,HG002
+9a71e2d,Fast-eval baseline on COLO829 chr20 TN (3/6 TP 62 FP; 7m09s),4.62,50.00,COLO829-TN
+9a71e2d,Fast-eval baseline on COLO829 chr20 TO (4/6 TP 854 FP: ~705 germline ~149 artifacts; 5m46s),0.47,66.67,COLO829-TO
+42f2f5c,Junction test in all modes + allele-aware matched-normal check + local_asm window restriction + tandem-copy DUP reporting (COLO829 chr20 TN: 3/6 TP 3 FP; 4m26s),50.00,50.00,COLO829-TN
+42f2f5c,Junction test in all modes + allele-aware matched-normal check (HG002 30x BAM chr21+22: 3m32s; +0.04P +0.09R vs 9a71e2d),74.27,45.69,HG002
