@@ -1,5 +1,7 @@
 # ossv Idea Queue
 
-- [ ] Realignment / Smith-Waterman read-to-haplotype scoring for ALT vs REF support, VAF, and genotype likelihoods
-- [ ] Reference-guided tandem duplication sequence resolution and local repeat expansion calling
-- [ ] COLO829 baseline + tumor-normal somatic scoring (matched-normal k-mer/clip/pair evidence + allele-fraction model)
+- [~] Idea D: Tandem-repeat / unspanned-insertion copy-number sizing (insert-size + repeat k-mer depth) & assembly precision purification
+- [~] Idea E: Discordant/transposed mate recruitment into local DBG for 150-1000bp INS (Alu/MEI/novel) + medium DEL/INS FN recovery
+- [~] Idea F: 5x local_asm runtime optimization (for 125x WG) + haplotype-aware matched-normal filtering for COLO829-TN/TO
+- [ ] Realignment / diploid genotype likelihood model (REF vs ALT read likelihoods for GT and VAF calibration)
+- [ ] Reference-guided tandem duplication sequence resolution and breakend microhomology polishing
