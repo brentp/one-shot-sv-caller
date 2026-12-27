@@ -17,3 +17,4 @@ dca0228,REJECTED: Fragment linkage resolved synthetic forks but restrictive junc
 414df78,REJECTED: Comparing assemblies across k-mer sizes gained 0.26 points of recall but lost 3.35 points of precision,67.10,18.71,HG002
 c5c4d70,Recruit mates genome-wide and assemble dispersed and novel insertions from both flanks with donor-copy gap fill,72.21,23.32,HG002
 df9331e,Assemble diploid haplotype pairs over whole repeats and choose them with a fragment likelihood,74.43,39.08,HG002
+475ec22,REJECTED: Repeat copy-number genotyper added only 0.61 points of recall on top of diploid repeat assembly (alone on c5c4d70 it reached 73.36/28.89),74.35,39.69,HG002
