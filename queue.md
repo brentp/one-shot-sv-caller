@@ -1,8 +1,8 @@
 # ossv Idea Queue
 
-- [ ] Local de Bruijn / OLC assembly of soft-clip + unmapped-mate + discordant-mate reads to reconstruct medium/large insertions (150-1000bp)
-- [ ] Realignment / smith-waterman scoring of local reference vs alt haplotype reads for accurate genotyping, VAF, and artifact filtering
-- [ ] Tandem repeat / microhomology-aware left-normalization and clustering of multi-read CIGAR indels and split reads
-- [ ] Reference-guided tandem duplication resolution (emitting resolved sequences / converting micro-DUPs and clipped tandem expansions)
-- [ ] Tumor-normal somatic likelihood ratio scoring and normal soft-clip/mismatch/k-mer local lookup for COLO829-TN
-- [ ] Multi-breakend / discordant-pair + soft-clip breakpoint polishing for DEL, DUP, INV, and BND events
+- [~] Local de Bruijn graph haplotype assembly + banded alignment around active soft-clip/unmapped-mate loci (50-800bp INS & DEL)
+- [~] Precision overhaul: reciprocal BND->INS detection, stricter two-sided MAPQ/PE validation for BND/INV/DUP, tandem-repeat SA artifact filtering
+- [~] Opposing-clip deletion stitching (up to 1kb), mate-rescued low-MAPQ clips, and multi-indel CIGAR aggregation + left-normalization
+- [ ] Realignment / Smith-Waterman read-to-haplotype scoring for ALT vs REF support, VAF, and genotype likelihoods
+- [ ] Reference-guided tandem duplication sequence resolution and local repeat expansion calling
+- [ ] COLO829 baseline + tumor-normal somatic scoring (matched-normal k-mer/clip/pair evidence + allele-fraction model)
