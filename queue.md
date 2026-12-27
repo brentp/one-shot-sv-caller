@@ -13,7 +13,7 @@ Of the smaller repeat INS, 104 have no call within 1 kb; the same holds for 66 o
 - [ ] Repeat insertions whose middle has almost no reads (C-rich or purine-only): size them from fragment lengths in a separate caller that runs only when assembly finds nothing.
 - [ ] Robustness: a 1% change of estimated depth or insert size moves chr21+22 recall by 1.1 points. Find which step of the repeat search flips, and make it stable.
 - [ ] (in progress) Idea X: run time. Profile the insertion rounds and the repeat search; 25 Mb chunks balance threads poorly.
-- [ ] Tumor-only artifacts: 2704 of 17396 FPs lack support in the normal. Apply the parts of the junction test that need no normal (allele confirmed on rescoring, fragment lengths) to tumor-only and germline calls. Germline FPs (14692) cannot be removed without population data.
+- [ ] (in progress) Idea Z: junction test without a normal, for tumor-only recall (59 of 68 on truth slices, 64 with a normal) and artifacts: 2704 of 17396 FPs lack support in the normal. Apply the parts of the junction test that need no normal (allele confirmed on rescoring, fragment lengths) to tumor-only and germline calls. Germline FPs (14692) cannot be removed without population data.
 - [ ] Pass alleles from recruited contigs to the repeat search as proposals where their novel k-mers are covered locally (repeats are the largest missed class).
 - [ ] Test finished insertion contigs for collapsed repeats by read depth on the contig.
 
