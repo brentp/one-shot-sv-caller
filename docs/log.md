@@ -18,3 +18,4 @@ dca0228,REJECTED: Fragment linkage resolved synthetic forks but restrictive junc
 c5c4d70,Recruit mates genome-wide and assemble dispersed and novel insertions from both flanks with donor-copy gap fill,72.21,23.32,HG002
 df9331e,Assemble diploid haplotype pairs over whole repeats and choose them with a fragment likelihood,74.43,39.08,HG002
 475ec22,REJECTED: Repeat copy-number genotyper added only 0.61 points of recall on top of diploid repeat assembly (alone on c5c4d70 it reached 73.36/28.89),74.35,39.69,HG002
+3eb68cb,REJECTED: Length of repeat insertions over 250 bp is not predictable from depth/clips/mates (50% within 0.7 vs 43% for a constant guess; median locus has 15% of allele k-mers); caller unchanged and gate not rerun,74.43,39.08,HG002
