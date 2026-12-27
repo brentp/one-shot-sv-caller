@@ -1,0 +1,7 @@
+/target/
+*.vcf
+*.vcf.gz
+*.vcf.gz.tbi
+/tmp_eval/
+__pycache__/
+*.pyc

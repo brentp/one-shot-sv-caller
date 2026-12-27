@@ -1,0 +1,621 @@
+use crate::hts::{
+    revcomp, BamReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FPAIRED, BAM_FQCFAIL,
+    BAM_FREAD1, BAM_FREVERSE, BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP, CIGAR_D, CIGAR_EQ,
+    CIGAR_H, CIGAR_I, CIGAR_M, CIGAR_N, CIGAR_S, CIGAR_X,
+};
+use crate::stats::SampleProfile;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Dir {
+    #[default]
+    Plus,  // sequence extends to the right (keeps left of pos: t[p[ or t]p])
+    Minus, // sequence extends to the left (keeps right of pos: ]p]t or [p[t)
+}
+
+#[derive(Debug, Clone)]
+pub struct IndelEv {
+    pub tid: i32,
+    pub pos: i64, // 0-based anchor position (base before indel)
+    pub is_ins: bool,
+    pub len: i64,
+    pub seq: Vec<u8>,
+    pub mapq: u8,
+    pub qhash: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SplitEv {
+    pub tid1: i32,
+    pub pos1: i64, // 0-based breakend coordinate
+    pub dir1: Dir,
+    pub tid2: i32,
+    pub pos2: i64,
+    pub dir2: Dir,
+    pub ins_seq: Vec<u8>,
+    pub mapq: u8,
+    pub qhash: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipEv {
+    pub pos: i64,
+    pub is_right: bool,
+    pub seq: Vec<u8>,
+    pub mapq: u8,
+    pub qhash: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscPair {
+    pub tid1: i32,
+    pub pos1: i64,
+    pub dir1: Dir,
+    pub tid2: i32,
+    pub pos2: i64,
+    pub dir2: Dir,
+    pub mapq: u8,
+    pub qhash: u64,
+}
+
+#[derive(Default)]
+pub struct ChunkEvidence {
+    pub indels: Vec<IndelEv>,
+    pub intra_splits: Vec<SplitEv>,
+    pub inter_splits: Vec<SplitEv>,
+    pub clips: Vec<ClipEv>,
+    pub intra_pairs: Vec<DiscPair>,
+    pub inter_pairs: Vec<DiscPair>,
+}
+
+#[derive(Debug, Clone)]
+struct AlnSeg {
+    tid: i32,
+    ref_start: i64,
+    ref_end: i64,
+    q_start: i64,
+    q_end: i64,
+    is_rev: bool,
+    mapq: u8,
+}
+
+pub fn canonicalize_pair(
+    tid1: i32,
+    pos1: i64,
+    dir1: Dir,
+    tid2: i32,
+    pos2: i64,
+    dir2: Dir,
+) -> (i32, i64, Dir, i32, i64, Dir, bool) {
+    if (tid1, pos1, dir1) <= (tid2, pos2, dir2) {
+        (tid1, pos1, dir1, tid2, pos2, dir2, false)
+    } else {
+        (tid2, pos2, dir2, tid1, pos1, dir1, true)
+    }
+}
+
+fn parse_cigar_str(s: &str) -> Vec<(u8, i64)> {
+    let mut ops = Vec::new();
+    let mut num = 0i64;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            num = num * 10 + (b - b'0') as i64;
+        } else {
+            if num > 0 {
+                ops.push((b, num));
+            }
+            num = 0;
+        }
+    }
+    ops
+}
+
+fn seg_from_cigar_ops(
+    tid: i32,
+    ref_start: i64,
+    is_rev: bool,
+    same_strand_as_primary: bool,
+    ops: &[(u8, i64)],
+    mapq: u8,
+) -> AlnSeg {
+    let mut lead_clip = 0i64;
+    let mut aligned_q = 0i64;
+    let mut ref_len = 0i64;
+    let mut total_q = 0i64;
+    let mut seen_aln = false;
+
+    for &(op, len) in ops {
+        match op {
+            b'S' | b'H' => {
+                if !seen_aln {
+                    lead_clip += len;
+                }
+                total_q += len;
+            }
+            b'M' | b'=' | b'X' => {
+                seen_aln = true;
+                aligned_q += len;
+                ref_len += len;
+                total_q += len;
+            }
+            b'I' => {
+                seen_aln = true;
+                aligned_q += len;
+                total_q += len;
+            }
+            b'D' | b'N' => {
+                seen_aln = true;
+                ref_len += len;
+            }
+            _ => {}
+        }
+    }
+
+    let (q_start, q_end) = if same_strand_as_primary {
+        (lead_clip, lead_clip + aligned_q)
+    } else {
+        let qs = total_q - (lead_clip + aligned_q);
+        (qs, qs + aligned_q)
+    };
+
+    AlnSeg {
+        tid,
+        ref_start,
+        ref_end: ref_start + ref_len,
+        q_start,
+        q_end,
+        is_rev,
+        mapq,
+    }
+}
+
+/// Convert two adjacent alignment segments (ordered along primary read query coordinates,
+/// `a.q_start < b.q_start`) into a canonical breakend junction.
+fn junction_from_segments(
+    a: &AlnSeg,
+    b: &AlnSeg,
+    primary_seq: &[u8],
+    primary_is_rev: bool,
+    qhash: u64,
+) -> Option<SplitEv> {
+    let q_overlap = a.q_end - b.q_start;
+    if q_overlap > 40 {
+        return None;
+    }
+    if (a.q_end - a.q_start) < 20 || (b.q_end - b.q_start) < 20 {
+        return None;
+    }
+
+    let a_same = a.is_rev == primary_is_rev;
+    let b_same = b.is_rev == primary_is_rev;
+    let mh = q_overlap.max(0);
+
+    let (pos1, dir1) = if a_same {
+        ((a.ref_end - 1).max(0), Dir::Plus)
+    } else {
+        (a.ref_start.max(0), Dir::Minus)
+    };
+    let (pos2, dir2) = if b_same {
+        ((b.ref_start + mh).max(0), Dir::Minus)
+    } else {
+        ((b.ref_end - 1 - mh).max(0), Dir::Plus)
+    };
+
+    let mut ins_seq = Vec::new();
+    if b.q_start > a.q_end && (b.q_start as usize) <= primary_seq.len() {
+        let slice = &primary_seq[a.q_end as usize..b.q_start as usize];
+        if a_same {
+            ins_seq.extend_from_slice(slice);
+        } else {
+            ins_seq = revcomp(slice);
+        }
+    }
+
+    // Handle same-strand insertions (including those with a short target-site duplication
+    // where pos2 <= pos1) BEFORE canonicalization would otherwise turn them into a tiny DUP.
+    if a.tid == b.tid && dir1 == Dir::Plus && dir2 == Dir::Minus {
+        let ref_gap = pos2 - pos1 - 1;
+        if ins_seq.len() as i64 >= 25 && ref_gap >= -50 && ref_gap <= 25 {
+            // If there is a TSD overlap (ref_gap < 0), include the duplicated ref bases from the read
+            let tsd = (-ref_gap).max(0) as usize;
+            let mut full_ins = Vec::with_capacity(tsd + ins_seq.len());
+            if tsd > 0 && a_same {
+                let end_q = (a.q_end as usize).min(primary_seq.len());
+                let start_q = end_q.saturating_sub(tsd);
+                full_ins.extend_from_slice(&primary_seq[start_q..end_q]);
+            }
+            full_ins.extend_from_slice(&ins_seq);
+            let anchor = pos1.min(pos2).max(0);
+            return Some(SplitEv {
+                tid1: a.tid,
+                pos1: anchor,
+                dir1: Dir::Plus,
+                tid2: a.tid,
+                pos2: anchor + 1,
+                dir2: Dir::Minus,
+                ins_seq: full_ins,
+                mapq: a.mapq.min(b.mapq),
+                qhash,
+            });
+        }
+        if ref_gap.abs() < 25 && (ins_seq.len() as i64) < 25 {
+            return None;
+        }
+    }
+
+    let (ct1, cp1, cd1, ct2, cp2, cd2, swapped) =
+        canonicalize_pair(a.tid, pos1, dir1, b.tid, pos2, dir2);
+    // Swapping breakends of an opposite-strand (++ or --) junction reverses traversal direction.
+    if swapped && !ins_seq.is_empty() && cd1 == cd2 {
+        ins_seq = revcomp(&ins_seq);
+    }
+
+    Some(SplitEv {
+        tid1: ct1,
+        pos1: cp1,
+        dir1: cd1,
+        tid2: ct2,
+        pos2: cp2,
+        dir2: cd2,
+        ins_seq,
+        mapq: a.mapq.min(b.mapq),
+        qhash,
+    })
+}
+
+pub fn extract_chunk_evidence(
+    bam_path: &str,
+    ref_path: &str,
+    tid: i32,
+    beg: i64,
+    end: i64,
+    profile: &SampleProfile,
+    name_to_tid: &HashMap<String, i32>,
+    valid_tids: &[bool],
+) -> Result<ChunkEvidence, String> {
+    let mut reader = BamReader::open(bam_path, ref_path, 1)?;
+    reader.seek_coords(tid, beg, end)?;
+
+    let mut ev = ChunkEvidence::default();
+    let mut seq_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut cigar_ops: Vec<(u8, i64)> = Vec::with_capacity(16);
+    let skip_flags = BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP | BAM_FSUPPLEMENTARY;
+    let min_indel = 25i64;
+    let min_clip = 12usize;
+
+    while reader.next_record()? {
+        let flag = reader.flag();
+        if (flag & skip_flags) != 0 {
+            continue;
+        }
+        let pos = reader.pos();
+        if pos < beg || pos >= end {
+            continue;
+        }
+        let mapq = reader.mapq();
+        let is_rev = (flag & BAM_FREVERSE) != 0;
+        let cigar = reader.cigar();
+        if cigar.is_empty() {
+            continue;
+        }
+
+        let mut seq_loaded = false;
+        let mut qhash_cache: Option<u64> = None;
+        let mut rpos = pos;
+        let mut qpos = 0usize;
+        let mut ref_len = 0i64;
+        let mut left_clip = 0usize;
+        let mut right_clip = 0usize;
+        let n_cigar = cigar.len();
+
+        for (idx, &c) in cigar.iter().enumerate() {
+            let op = c & 0xF;
+            let len = (c >> 4) as i64;
+            match op {
+                CIGAR_M | CIGAR_EQ | CIGAR_X => {
+                    rpos += len;
+                    qpos += len as usize;
+                    ref_len += len;
+                }
+                CIGAR_D => {
+                    if len >= min_indel && mapq >= 10 {
+                        let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                        ev.indels.push(IndelEv {
+                            tid,
+                            pos: (rpos - 1).max(0),
+                            is_ins: false,
+                            len,
+                            seq: Vec::new(),
+                            mapq,
+                            qhash: qh,
+                        });
+                    }
+                    rpos += len;
+                    ref_len += len;
+                }
+                CIGAR_I => {
+                    if len >= min_indel && mapq >= 10 {
+                        if !seq_loaded {
+                            reader.seq_into(&mut seq_buf);
+                            seq_loaded = true;
+                        }
+                        let end_q = (qpos + len as usize).min(seq_buf.len());
+                        if end_q > qpos {
+                            let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                            ev.indels.push(IndelEv {
+                                tid,
+                                pos: (rpos - 1).max(0),
+                                is_ins: true,
+                                len,
+                                seq: seq_buf[qpos..end_q].to_vec(),
+                                mapq,
+                                qhash: qh,
+                            });
+                        }
+                    }
+                    qpos += len as usize;
+                }
+                CIGAR_N => {
+                    rpos += len;
+                    ref_len += len;
+                }
+                CIGAR_S => {
+                    if idx == 0 {
+                        left_clip = len as usize;
+                    } else if idx + 1 == n_cigar {
+                        right_clip = len as usize;
+                    }
+                    qpos += len as usize;
+                }
+                CIGAR_H => {}
+                _ => {}
+            }
+        }
+
+        // 1. Soft-clip evidence
+        if mapq >= 15 && (left_clip >= min_clip || right_clip >= min_clip) {
+            let qual = reader.qual();
+            if left_clip >= min_clip && left_clip <= qual.len() {
+                let qsum: usize = qual[..left_clip].iter().map(|&q| q as usize).sum();
+                if qsum / left_clip >= 15 {
+                    if !seq_loaded {
+                        reader.seq_into(&mut seq_buf);
+                        seq_loaded = true;
+                    }
+                    if left_clip <= seq_buf.len() {
+                        let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                        ev.clips.push(ClipEv {
+                            pos,
+                            is_right: false,
+                            seq: seq_buf[..left_clip].to_vec(),
+                            mapq,
+                            qhash: qh,
+                        });
+                    }
+                }
+            }
+            if right_clip >= min_clip && right_clip <= qual.len() {
+                let start_q = qual.len() - right_clip;
+                let qsum: usize = qual[start_q..].iter().map(|&q| q as usize).sum();
+                if qsum / right_clip >= 15 {
+                    if !seq_loaded {
+                        reader.seq_into(&mut seq_buf);
+                        seq_loaded = true;
+                    }
+                    if right_clip <= seq_buf.len() {
+                        let s0 = seq_buf.len() - right_clip;
+                        let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                        ev.clips.push(ClipEv {
+                            pos: pos + ref_len,
+                            is_right: true,
+                            seq: seq_buf[s0..].to_vec(),
+                            mapq,
+                            qhash: qh,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Split-read evidence from SA:Z: tag
+        if let Some(sa_str) = reader.aux_str(b"SA") {
+            if !seq_loaded {
+                reader.seq_into(&mut seq_buf);
+            }
+            cigar_ops.clear();
+            for &c in cigar {
+                let op_ch = match c & 0xF {
+                    CIGAR_M => b'M',
+                    CIGAR_I => b'I',
+                    CIGAR_D => b'D',
+                    CIGAR_N => b'N',
+                    CIGAR_S => b'S',
+                    CIGAR_H => b'H',
+                    CIGAR_EQ => b'=',
+                    CIGAR_X => b'X',
+                    _ => b'M',
+                };
+                cigar_ops.push((op_ch, (c >> 4) as i64));
+            }
+            let primary_seg = seg_from_cigar_ops(tid, pos, is_rev, true, &cigar_ops, mapq);
+            let mut segs = Vec::with_capacity(4);
+            segs.push(primary_seg);
+
+            for entry in sa_str.split(';') {
+                if entry.is_empty() {
+                    continue;
+                }
+                let mut parts = entry.split(',');
+                let rname = match parts.next() {
+                    Some(x) => x,
+                    None => continue,
+                };
+                let sa_pos: i64 = match parts.next().and_then(|x| x.parse::<i64>().ok()) {
+                    Some(x) => x - 1,
+                    None => continue,
+                };
+                let sa_rev = match parts.next() {
+                    Some("-") => true,
+                    Some("+") => false,
+                    _ => continue,
+                };
+                let sa_cigar = match parts.next() {
+                    Some(x) => x,
+                    None => continue,
+                };
+                let sa_mapq: u8 = match parts.next().and_then(|x| x.parse::<u8>().ok()) {
+                    Some(x) => x,
+                    None => continue,
+                };
+                let sa_tid = match name_to_tid.get(rname) {
+                    Some(&t) if (t as usize) < valid_tids.len() && valid_tids[t as usize] => t,
+                    _ => continue,
+                };
+                if mapq.max(sa_mapq) < 15 || mapq.min(sa_mapq) < 5 {
+                    continue;
+                }
+                let ops = parse_cigar_str(sa_cigar);
+                segs.push(seg_from_cigar_ops(
+                    sa_tid,
+                    sa_pos,
+                    sa_rev,
+                    sa_rev == is_rev,
+                    &ops,
+                    sa_mapq,
+                ));
+            }
+
+            if segs.len() >= 2 {
+                let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                segs.sort_by_key(|s| (s.q_start, s.q_end));
+                for w in segs.windows(2) {
+                    if let Some(sev) = junction_from_segments(&w[0], &w[1], &seq_buf, is_rev, qh) {
+                        if sev.tid1 == sev.tid2 {
+                            if sev.tid1 == tid {
+                                ev.intra_splits.push(sev);
+                            }
+                        } else {
+                            ev.inter_splits.push(sev);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Discordant read-pair evidence
+        if (flag & BAM_FPAIRED) != 0 && (flag & BAM_FMUNMAP) == 0 && mapq >= 15 {
+            let mtid = reader.mtid();
+            let mpos = reader.mpos();
+            if mtid < 0 || (mtid as usize) >= valid_tids.len() || !valid_tids[mtid as usize] {
+                continue;
+            }
+            let is_first = (tid, pos) < (mtid, mpos)
+                || (tid == mtid && pos == mpos && (flag & BAM_FREAD1) != 0);
+            if !is_first {
+                continue;
+            }
+            let mate_rev = (flag & BAM_FMREVERSE) != 0;
+            let dir1 = if !is_rev { Dir::Plus } else { Dir::Minus };
+            let dir2 = if !mate_rev { Dir::Plus } else { Dir::Minus };
+            let p1 = if dir1 == Dir::Plus { pos + ref_len } else { pos };
+            let p2 = if dir2 == Dir::Plus {
+                mpos + profile.read_len
+            } else {
+                mpos
+            };
+
+            if tid == mtid {
+                let span = (mpos - pos).abs() + profile.read_len;
+                let is_del = dir1 == Dir::Plus && dir2 == Dir::Minus && span > profile.isize_max;
+                let is_dup =
+                    dir1 == Dir::Minus && dir2 == Dir::Plus && (mpos - pos) > profile.read_len;
+                let is_inv = dir1 == dir2 && (mpos - pos) > 50;
+                if is_del || is_dup || is_inv {
+                    let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                    let (ct1, cp1, cd1, ct2, cp2, cd2, _) =
+                        canonicalize_pair(tid, p1, dir1, mtid, p2, dir2);
+                    ev.intra_pairs.push(DiscPair {
+                        tid1: ct1,
+                        pos1: cp1,
+                        dir1: cd1,
+                        tid2: ct2,
+                        pos2: cp2,
+                        dir2: cd2,
+                        mapq,
+                        qhash: qh,
+                    });
+                }
+            } else if mapq >= 25 {
+                let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                let (ct1, cp1, cd1, ct2, cp2, cd2, _) =
+                    canonicalize_pair(tid, p1, dir1, mtid, p2, dir2);
+                ev.inter_pairs.push(DiscPair {
+                    tid1: ct1,
+                    pos1: cp1,
+                    dir1: cd1,
+                    tid2: ct2,
+                    pos2: cp2,
+                    dir2: cd2,
+                    mapq,
+                    qhash: qh,
+                });
+            }
+        }
+    }
+
+    Ok(ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_junction_del_dup_inv() {
+        let seq = vec![b'A'; 150];
+        let a = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1080, q_start: 0, q_end: 80, is_rev: false, mapq: 60 };
+        let b = AlnSeg { tid: 0, ref_start: 2000, ref_end: 2070, q_start: 80, q_end: 150, is_rev: false, mapq: 60 };
+        let del = junction_from_segments(&a, &b, &seq, false, 1).unwrap();
+        assert_eq!((del.pos1, del.dir1, del.pos2, del.dir2), (1079, Dir::Plus, 2000, Dir::Minus));
+
+        let da = AlnSeg { tid: 0, ref_start: 2000, ref_end: 2080, q_start: 0, q_end: 80, is_rev: false, mapq: 60 };
+        let db = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1070, q_start: 80, q_end: 150, is_rev: false, mapq: 60 };
+        let dup = junction_from_segments(&da, &db, &seq, false, 2).unwrap();
+        assert_eq!((dup.pos1, dup.dir1, dup.pos2, dup.dir2), (1000, Dir::Minus, 2079, Dir::Plus));
+
+        let ia = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1080, q_start: 0, q_end: 80, is_rev: false, mapq: 60 };
+        let ib = AlnSeg { tid: 0, ref_start: 2000, ref_end: 2070, q_start: 80, q_end: 150, is_rev: true, mapq: 60 };
+        let inv = junction_from_segments(&ia, &ib, &seq, false, 3).unwrap();
+        assert_eq!((inv.pos1, inv.dir1, inv.pos2, inv.dir2), (1079, Dir::Plus, 2069, Dir::Plus));
+
+        let ja = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1080, q_start: 0, q_end: 80, is_rev: true, mapq: 60 };
+        let jb = AlnSeg { tid: 0, ref_start: 2000, ref_end: 2070, q_start: 80, q_end: 150, is_rev: false, mapq: 60 };
+        let inv2 = junction_from_segments(&ja, &jb, &seq, false, 4).unwrap();
+        assert_eq!((inv2.pos1, inv2.dir1, inv2.pos2, inv2.dir2), (1000, Dir::Minus, 2000, Dir::Minus));
+    }
+
+    #[test]
+    fn test_split_ins_with_tsd_and_swapped_ins_revcomp() {
+        // Split-read insertion with 10bp TSD: seg a ends at 1050, seg b starts at 1040, 35bp unaligned ins
+        let mut seq = vec![b'C'; 40];
+        seq.extend_from_slice(b"GCTAGCTAGC"); // 10bp TSD at q[40..50]
+        seq.extend_from_slice(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); // 35bp ins at q[50..85]
+        seq.extend_from_slice(&vec![b'T'; 50]); // q[85..135]
+        let a = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1050, q_start: 0, q_end: 50, is_rev: false, mapq: 60 };
+        let b = AlnSeg { tid: 0, ref_start: 1040, ref_end: 1090, q_start: 85, q_end: 135, is_rev: false, mapq: 60 };
+        let ins = junction_from_segments(&a, &b, &seq, false, 5).unwrap();
+        assert_eq!(ins.dir1, Dir::Plus);
+        assert_eq!(ins.dir2, Dir::Minus);
+        assert_eq!(ins.ins_seq.len(), 45); // 10bp TSD + 35bp novel ins
+
+        // Swapped ++ junction (tid1=1 -> tid2=0) MUST reverse-complement ins_seq
+        let mut seq2 = vec![b'A'; 50];
+        seq2.extend_from_slice(b"AAACCC"); // 6bp junction insertion
+        seq2.extend_from_slice(&vec![b'G'; 50]);
+        let s1 = AlnSeg { tid: 1, ref_start: 2000, ref_end: 2050, q_start: 0, q_end: 50, is_rev: false, mapq: 60 };
+        let s2 = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1050, q_start: 56, q_end: 106, is_rev: true, mapq: 60 };
+        let bnd = junction_from_segments(&s1, &s2, &seq2, false, 6).unwrap();
+        assert_eq!((bnd.tid1, bnd.dir1, bnd.tid2, bnd.dir2), (0, Dir::Plus, 1, Dir::Plus));
+        assert_eq!(bnd.ins_seq, b"GGGTTT");
+    }
+}
