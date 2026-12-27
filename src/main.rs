@@ -7,7 +7,10 @@ mod local_asm;
 mod stats;
 mod vcf;
 
-use crate::cluster::{call_contig_candidates, cluster_pairs_and_merge, cluster_splits, SvCandidate};
+use crate::cluster::{
+    call_contig_candidates, cluster_pairs_and_merge, cluster_splits,
+    reconstruct_templated_insertions, SvCandidate,
+};
 use crate::evidence::{extract_chunk_evidence, DiscPair, SplitEv};
 use crate::filter::filter_and_genotype;
 use crate::hts::{BamReader, FastaReader};
@@ -281,6 +284,9 @@ fn main() {
     let mut global_cands = cluster_splits(&mut global_splits);
     cluster_pairs_and_merge(&mut global_pairs, &mut global_cands, &profile);
     all_cands.append(&mut global_cands);
+
+    let fasta = FastaReader::open(&cfg.ref_fa).expect("open fasta");
+    reconstruct_templated_insertions(&mut all_cands, &contigs, &fasta);
     all_cands.sort_by_key(|c| (c.tid1, c.pos1, c.tid2, c.pos2));
 
     // Filter and genotype candidates
@@ -290,11 +296,11 @@ fn main() {
         cfg.normal.as_deref(),
         &cfg.ref_fa,
         &contigs,
+        &fasta,
         &profile,
     )
     .expect("filtering failed");
 
-    let fasta = FastaReader::open(&cfg.ref_fa).expect("open fasta");
     let pass_n = write_vcf(&cfg.out, "SAMPLE", &contigs, &all_cands, &fasta)
         .expect("write vcf failed");
     eprintln!(

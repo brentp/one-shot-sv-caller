@@ -34,7 +34,9 @@ pub struct SplitEv {
     pub pos2: i64,
     pub dir2: Dir,
     pub ins_seq: Vec<u8>,
-    pub mapq: u8,
+    pub mapq: u8, // min(a.mapq, b.mapq)
+    pub is_rev: bool,
+    pub has_xa: bool,
     pub qhash: u64,
 }
 
@@ -56,6 +58,7 @@ pub struct DiscPair {
     pub pos2: i64,
     pub dir2: Dir,
     pub mapq: u8,
+    pub has_xa: bool,
     pub qhash: u64,
 }
 
@@ -178,6 +181,7 @@ fn junction_from_segments(
     b: &AlnSeg,
     primary_seq: &[u8],
     primary_is_rev: bool,
+    has_xa: bool,
     qhash: u64,
 ) -> Option<SplitEv> {
     let q_overlap = a.q_end - b.q_start;
@@ -213,6 +217,8 @@ fn junction_from_segments(
         }
     }
 
+    let min_mq = a.mapq.min(b.mapq);
+
     // Handle same-strand insertions (including those with a short target-site duplication
     // where pos2 <= pos1) BEFORE canonicalization would otherwise turn them into a tiny DUP.
     if a.tid == b.tid && dir1 == Dir::Plus && dir2 == Dir::Minus {
@@ -227,7 +233,7 @@ fn junction_from_segments(
                 full_ins.extend_from_slice(&primary_seq[start_q..end_q]);
             }
             full_ins.extend_from_slice(&ins_seq);
-            let anchor = pos1.min(pos2).max(0);
+            let anchor = pos1.min(pos2.saturating_sub(1)).max(0);
             return Some(SplitEv {
                 tid1: a.tid,
                 pos1: anchor,
@@ -236,7 +242,9 @@ fn junction_from_segments(
                 pos2: anchor + 1,
                 dir2: Dir::Minus,
                 ins_seq: full_ins,
-                mapq: a.mapq.min(b.mapq),
+                mapq: min_mq,
+                is_rev: primary_is_rev,
+                has_xa,
                 qhash,
             });
         }
@@ -260,7 +268,59 @@ fn junction_from_segments(
         pos2: cp2,
         dir2: cd2,
         ins_seq,
+        mapq: min_mq,
+        is_rev: primary_is_rev,
+        has_xa,
+        qhash,
+    })
+}
+
+/// Detect a 3-segment spanning templated insertion within a single read:
+/// flanking segments `a` and `b` map to the same contig/strand within [-50, 5]bp on the reference
+/// while jumping over a middle segment (donor from another contig or distant locus).
+fn spanning_templated_ins(
+    a: &AlnSeg,
+    b: &AlnSeg,
+    primary_seq: &[u8],
+    primary_is_rev: bool,
+    has_xa: bool,
+    qhash: u64,
+) -> Option<SplitEv> {
+    if a.tid != b.tid || a.is_rev != primary_is_rev || b.is_rev != primary_is_rev {
+        return None;
+    }
+    if a.mapq.min(b.mapq) < 20 {
+        return None;
+    }
+    if (a.q_end - a.q_start) < 20 || (b.q_end - b.q_start) < 20 {
+        return None;
+    }
+    let ref_gap = b.ref_start - a.ref_end;
+    if ref_gap < -50 || ref_gap > 5 {
+        return None;
+    }
+    if b.q_start <= a.q_end || (b.q_start as usize) > primary_seq.len() {
+        return None;
+    }
+    let tsd = (-ref_gap).max(0) as usize;
+    let ins_core_len = (b.q_start - a.q_end) as usize;
+    if tsd + ins_core_len < 25 {
+        return None;
+    }
+    let start_q = (a.q_end as usize).saturating_sub(tsd);
+    let full_ins = primary_seq[start_q..b.q_start as usize].to_vec();
+    let anchor = (a.ref_end - 1).min(b.ref_start.saturating_sub(1)).max(0);
+    Some(SplitEv {
+        tid1: a.tid,
+        pos1: anchor,
+        dir1: Dir::Plus,
+        tid2: a.tid,
+        pos2: anchor + 1,
+        dir2: Dir::Minus,
+        ins_seq: full_ins,
         mapq: a.mapq.min(b.mapq),
+        is_rev: primary_is_rev,
+        has_xa,
         qhash,
     })
 }
@@ -648,7 +708,9 @@ pub fn extract_chunk_evidence(
         }
 
         // 2. Split-read evidence from SA:Z: tag
+        let mut xa_cache: Option<bool> = None;
         if let Some(sa_str) = reader.aux_str(b"SA") {
+            let has_xa = *xa_cache.get_or_insert_with(|| reader.aux_str(b"XA").is_some());
             if !seq_loaded {
                 reader.seq_into(&mut seq_buf);
             }
@@ -701,7 +763,14 @@ pub fn extract_chunk_evidence(
                     Some(&t) if (t as usize) < valid_tids.len() && valid_tids[t as usize] => t,
                     _ => continue,
                 };
-                if mapq.max(sa_mapq) < 15 || mapq.min(sa_mapq) < 5 {
+                // Enforce two-sided mapping quality: strict for inter-chromosomal/inverted rearrangements,
+                // moderate floor for intra-chromosomal same-strand indels/tandem dups.
+                let is_rearr = sa_tid != tid || sa_rev != is_rev;
+                if is_rearr {
+                    if mapq.min(sa_mapq) < 15 || mapq.max(sa_mapq) < 25 {
+                        continue;
+                    }
+                } else if mapq.min(sa_mapq) < 5 || mapq.max(sa_mapq) < 15 {
                     continue;
                 }
                 let ops = parse_cigar_str(sa_cigar);
@@ -718,8 +787,33 @@ pub fn extract_chunk_evidence(
             if segs.len() >= 2 {
                 let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
                 segs.sort_by_key(|s| (s.q_start, s.q_end));
-                for w in segs.windows(2) {
-                    if let Some(sev) = junction_from_segments(&w[0], &w[1], &seq_buf, is_rev, qh) {
+                // First check for 3-segment spanning templated insertions [a, mid, b]
+                let mut consumed_edge = vec![false; segs.len() - 1];
+                if segs.len() >= 3 {
+                    for i in 0..segs.len() - 2 {
+                        if let Some(ins_ev) = spanning_templated_ins(
+                            &segs[i],
+                            &segs[i + 2],
+                            &seq_buf,
+                            is_rev,
+                            has_xa,
+                            qh,
+                        ) {
+                            if ins_ev.tid1 == tid {
+                                ev.intra_splits.push(ins_ev);
+                                consumed_edge[i] = true;
+                                consumed_edge[i + 1] = true;
+                            }
+                        }
+                    }
+                }
+                for (i, w) in segs.windows(2).enumerate() {
+                    if consumed_edge[i] {
+                        continue;
+                    }
+                    if let Some(sev) =
+                        junction_from_segments(&w[0], &w[1], &seq_buf, is_rev, has_xa, qh)
+                    {
                         if sev.tid1 == sev.tid2 {
                             if sev.tid1 == tid {
                                 ev.intra_splits.push(sev);
@@ -761,6 +855,7 @@ pub fn extract_chunk_evidence(
                     dir1 == Dir::Minus && dir2 == Dir::Plus && (mpos - pos) > profile.read_len;
                 let is_inv = dir1 == dir2 && (mpos - pos) > 50;
                 if is_del || is_dup || is_inv {
+                    let has_xa = *xa_cache.get_or_insert_with(|| reader.aux_str(b"XA").is_some());
                     let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
                     let (ct1, cp1, cd1, ct2, cp2, cd2, _) =
                         canonicalize_pair(tid, p1, dir1, mtid, p2, dir2);
@@ -772,10 +867,12 @@ pub fn extract_chunk_evidence(
                         pos2: cp2,
                         dir2: cd2,
                         mapq,
+                        has_xa,
                         qhash: qh,
                     });
                 }
             } else if mapq >= 25 {
+                let has_xa = *xa_cache.get_or_insert_with(|| reader.aux_str(b"XA").is_some());
                 let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
                 let (ct1, cp1, cd1, ct2, cp2, cd2, _) =
                     canonicalize_pair(tid, p1, dir1, mtid, p2, dir2);
@@ -787,6 +884,7 @@ pub fn extract_chunk_evidence(
                     pos2: cp2,
                     dir2: cd2,
                     mapq,
+                    has_xa,
                     qhash: qh,
                 });
             }
@@ -820,22 +918,22 @@ mod tests {
         let seq = vec![b'A'; 150];
         let a = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1080, q_start: 0, q_end: 80, is_rev: false, mapq: 60 };
         let b = AlnSeg { tid: 0, ref_start: 2000, ref_end: 2070, q_start: 80, q_end: 150, is_rev: false, mapq: 60 };
-        let del = junction_from_segments(&a, &b, &seq, false, 1).unwrap();
+        let del = junction_from_segments(&a, &b, &seq, false, false, 1).unwrap();
         assert_eq!((del.pos1, del.dir1, del.pos2, del.dir2), (1079, Dir::Plus, 2000, Dir::Minus));
 
         let da = AlnSeg { tid: 0, ref_start: 2000, ref_end: 2080, q_start: 0, q_end: 80, is_rev: false, mapq: 60 };
         let db = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1070, q_start: 80, q_end: 150, is_rev: false, mapq: 60 };
-        let dup = junction_from_segments(&da, &db, &seq, false, 2).unwrap();
+        let dup = junction_from_segments(&da, &db, &seq, false, false, 2).unwrap();
         assert_eq!((dup.pos1, dup.dir1, dup.pos2, dup.dir2), (1000, Dir::Minus, 2079, Dir::Plus));
 
         let ia = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1080, q_start: 0, q_end: 80, is_rev: false, mapq: 60 };
         let ib = AlnSeg { tid: 0, ref_start: 2000, ref_end: 2070, q_start: 80, q_end: 150, is_rev: true, mapq: 60 };
-        let inv = junction_from_segments(&ia, &ib, &seq, false, 3).unwrap();
+        let inv = junction_from_segments(&ia, &ib, &seq, false, false, 3).unwrap();
         assert_eq!((inv.pos1, inv.dir1, inv.pos2, inv.dir2), (1079, Dir::Plus, 2069, Dir::Plus));
 
         let ja = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1080, q_start: 0, q_end: 80, is_rev: true, mapq: 60 };
         let jb = AlnSeg { tid: 0, ref_start: 2000, ref_end: 2070, q_start: 80, q_end: 150, is_rev: false, mapq: 60 };
-        let inv2 = junction_from_segments(&ja, &jb, &seq, false, 4).unwrap();
+        let inv2 = junction_from_segments(&ja, &jb, &seq, false, false, 4).unwrap();
         assert_eq!((inv2.pos1, inv2.dir1, inv2.pos2, inv2.dir2), (1000, Dir::Minus, 2000, Dir::Minus));
     }
 
@@ -848,7 +946,7 @@ mod tests {
         seq.extend_from_slice(&vec![b'T'; 50]); // q[85..135]
         let a = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1050, q_start: 0, q_end: 50, is_rev: false, mapq: 60 };
         let b = AlnSeg { tid: 0, ref_start: 1040, ref_end: 1090, q_start: 85, q_end: 135, is_rev: false, mapq: 60 };
-        let ins = junction_from_segments(&a, &b, &seq, false, 5).unwrap();
+        let ins = junction_from_segments(&a, &b, &seq, false, false, 5).unwrap();
         assert_eq!(ins.dir1, Dir::Plus);
         assert_eq!(ins.dir2, Dir::Minus);
         assert_eq!(ins.ins_seq.len(), 45); // 10bp TSD + 35bp novel ins
@@ -859,8 +957,22 @@ mod tests {
         seq2.extend_from_slice(&vec![b'G'; 50]);
         let s1 = AlnSeg { tid: 1, ref_start: 2000, ref_end: 2050, q_start: 0, q_end: 50, is_rev: false, mapq: 60 };
         let s2 = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1050, q_start: 56, q_end: 106, is_rev: true, mapq: 60 };
-        let bnd = junction_from_segments(&s1, &s2, &seq2, false, 6).unwrap();
+        let bnd = junction_from_segments(&s1, &s2, &seq2, false, false, 6).unwrap();
         assert_eq!((bnd.tid1, bnd.dir1, bnd.tid2, bnd.dir2), (0, Dir::Plus, 1, Dir::Plus));
         assert_eq!(bnd.ins_seq, b"GGGTTT");
+    }
+
+    #[test]
+    fn test_spanning_templated_ins_3_segments() {
+        let mut seq = vec![b'C'; 48];
+        seq.extend_from_slice(b"GT"); // 2bp TSD at q[48..50]
+        seq.extend_from_slice(b"TTTTTACTTTTTTAATGTGGCTACTAGAAAACTTGAAATTCCGTATGTGGCTTGCATTGCATTT"); // 64bp donor+novel
+        seq.extend_from_slice(&vec![b'G'; 45]);
+        let a = AlnSeg { tid: 0, ref_start: 1000, ref_end: 1050, q_start: 0, q_end: 50, is_rev: false, mapq: 60 };
+        let b = AlnSeg { tid: 0, ref_start: 1048, ref_end: 1093, q_start: 114, q_end: 159, is_rev: false, mapq: 60 };
+        let ins = spanning_templated_ins(&a, &b, &seq, false, false, 7).unwrap();
+        assert_eq!(ins.pos1, 1047);
+        assert_eq!(ins.ins_seq.len(), 66);
+        assert!(ins.ins_seq.starts_with(b"GTTTTTTAC"));
     }
 }

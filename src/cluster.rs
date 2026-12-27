@@ -1,6 +1,6 @@
 use crate::assemble::{assemble_opposing_clip_indels, build_ins_consensus};
 use crate::evidence::{ChunkEvidence, Dir, DiscPair, IndelEv, SplitEv};
-use crate::hts::FastaReader;
+use crate::hts::{revcomp, FastaReader};
 use crate::stats::SampleProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -37,6 +37,7 @@ pub struct SvCandidate {
     pub svlen: i64,
     pub ref_seq: Vec<u8>,
     pub alt_seq: Vec<u8>,
+    pub ins_seq: Vec<u8>, // junction-inserted sequence preserved on BND/DEL/DUP/INV splits
     pub sr_count: usize,
     pub pe_count: usize,
     pub cigar_count: usize,
@@ -45,6 +46,11 @@ pub struct SvCandidate {
     pub asm_ref_count: usize,
     pub asm_validated: bool,
     pub is_long_local_repeat_ins: bool,
+    pub fwd_sr: usize,
+    pub rev_sr: usize,
+    pub both_hi_mapq_sr: usize, // splits with min(a.mapq, b.mapq) >= 25
+    pub sr_xa_count: usize,
+    pub pe_xa_count: usize,
     pub frags: Vec<u64>, // sorted deduplicated fragment qname hashes
     pub max_mapq: u8,
     pub mean_mapq: f32,
@@ -70,6 +76,7 @@ impl Default for SvCandidate {
             svlen: 0,
             ref_seq: Vec::new(),
             alt_seq: Vec::new(),
+            ins_seq: Vec::new(),
             sr_count: 0,
             pe_count: 0,
             cigar_count: 0,
@@ -78,6 +85,11 @@ impl Default for SvCandidate {
             asm_ref_count: 0,
             asm_validated: false,
             is_long_local_repeat_ins: false,
+            fwd_sr: 0,
+            rev_sr: 0,
+            both_hi_mapq_sr: 0,
+            sr_xa_count: 0,
+            pe_xa_count: 0,
             frags: Vec::new(),
             max_mapq: 0,
             mean_mapq: 0.0,
@@ -251,6 +263,16 @@ pub fn cluster_splits(splits: &mut [SplitEv]) -> Vec<SvCandidate> {
         let max_mapq = group.iter().map(|&k| splits[k].mapq).max().unwrap_or(0);
         let mean_mapq =
             group.iter().map(|&k| splits[k].mapq as f32).sum::<f32>() / group.len() as f32;
+        let fwd_sr = group.iter().filter(|&&k| !splits[k].is_rev).count();
+        let rev_sr = group.len() - fwd_sr;
+        let both_hi_mapq_sr = dedup_hashes(
+            group.iter().filter(|&&k| splits[k].mapq >= 25).map(|&k| splits[k].qhash),
+        )
+        .len();
+        let sr_xa_count = dedup_hashes(
+            group.iter().filter(|&&k| splits[k].has_xa).map(|&k| splits[k].qhash),
+        )
+        .len();
 
         let ins_seqs: Vec<&[u8]> = group
             .iter()
@@ -296,8 +318,13 @@ pub fn cluster_splits(splits: &mut [SplitEv]) -> Vec<SvCandidate> {
             dir2: s0.dir2,
             svtype,
             svlen,
-            alt_seq: if svtype == SvType::Ins { ins_cons } else { Vec::new() },
+            alt_seq: if svtype == SvType::Ins { ins_cons.clone() } else { Vec::new() },
+            ins_seq: if svtype != SvType::Ins { ins_cons } else { Vec::new() },
             sr_count: frags.len(),
+            fwd_sr,
+            rev_sr,
+            both_hi_mapq_sr,
+            sr_xa_count,
             frags,
             max_mapq,
             mean_mapq,
@@ -367,6 +394,10 @@ pub fn cluster_pairs_and_merge(
         let max_mapq = group.iter().map(|&k| pairs[k].mapq).max().unwrap_or(0);
         let mean_mapq =
             group.iter().map(|&k| pairs[k].mapq as f32).sum::<f32>() / group.len() as f32;
+        let pe_xa_count = dedup_hashes(
+            group.iter().filter(|&&k| pairs[k].has_xa).map(|&k| pairs[k].qhash),
+        )
+        .len();
 
         // Expected SV type of this discordant pair cluster
         let pair_svtype = if p0.tid1 != p0.tid2 {
@@ -414,12 +445,20 @@ pub fn cluster_pairs_and_merge(
         if let Some(idx) = best_idx {
             let c = &mut sr_cands[idx];
             c.pe_count += frags.len();
+            c.pe_xa_count += pe_xa_count;
             c.merge_frags(&frags);
             c.max_mapq = c.max_mapq.max(max_mapq);
             continue;
         }
 
-        if frags.len() < profile.min_pe_only_support() {
+        // Retain inter-chromosomal PE clusters down to 3 frags so reciprocal BND->INS pairing
+        // can catch a weaker second breakend; standalone BNDs still require full support in filter.rs.
+        let min_keep = if pair_svtype == SvType::Bnd {
+            3
+        } else {
+            profile.min_pe_only_support()
+        };
+        if frags.len() < min_keep {
             continue;
         }
         let svlen = match pair_svtype {
@@ -456,6 +495,7 @@ pub fn cluster_pairs_and_merge(
             svtype: pair_svtype,
             svlen,
             pe_count: frags.len(),
+            pe_xa_count,
             frags,
             max_mapq,
             mean_mapq,
@@ -669,6 +709,359 @@ fn dedup_candidates(mut cands: Vec<SvCandidate>) -> Vec<SvCandidate> {
     kept
 }
 
+fn oriented_ins_seq(cand: &SvCandidate, ins_is_first: bool) -> Vec<u8> {
+    if cand.ins_seq.is_empty() {
+        return Vec::new();
+    }
+    if cand.dir1 == cand.dir2 && !ins_is_first {
+        revcomp(&cand.ins_seq)
+    } else {
+        cand.ins_seq.clone()
+    }
+}
+
+/// Build trimmed VCF `(pos0, ref_allele, alt_allele)` for a templated insertion at
+/// `[p_left (Plus), p_right (Minus)]` with inserted sequence `inserted`.
+fn build_templated_ins_allele(
+    win_start: i64,
+    ref_win: &[u8],
+    p_left: i64,
+    p_right: i64,
+    inserted: &[u8],
+) -> Option<(i64, Vec<u8>, Vec<u8>)> {
+    let win_end = win_start + ref_win.len() as i64; // exclusive
+    if p_left < win_start || p_left >= win_end || p_right <= win_start || p_right >= win_end {
+        return None;
+    }
+    let l_end = (p_left - win_start + 1) as usize;
+    let r_start = (p_right - win_start) as usize;
+    let mut alt_full = Vec::with_capacity(l_end + inserted.len() + (ref_win.len() - r_start));
+    alt_full.extend_from_slice(&ref_win[..l_end]);
+    alt_full.extend_from_slice(inserted);
+    alt_full.extend_from_slice(&ref_win[r_start..]);
+
+    let mut pref = 0usize;
+    let min_len = ref_win.len().min(alt_full.len());
+    while pref < min_len && ref_win[pref] == alt_full[pref] {
+        pref += 1;
+    }
+    let mut r_end = ref_win.len();
+    let mut a_end = alt_full.len();
+    while r_end > pref && a_end > pref && ref_win[r_end - 1] == alt_full[a_end - 1] {
+        r_end -= 1;
+        a_end -= 1;
+    }
+    let anchor = pref.saturating_sub(1);
+    let final_pos = win_start + anchor as i64;
+    let final_ref = ref_win[anchor..r_end].to_vec();
+    let final_alt = alt_full[anchor..a_end].to_vec();
+    if final_ref.is_empty() || final_alt.len() <= final_ref.len() {
+        return None;
+    }
+    Some((final_pos, final_ref, final_alt))
+}
+
+#[derive(Clone, Copy)]
+struct BndEndpoint {
+    cand_idx: usize,
+    ins_tid: i32,
+    ins_pos: i64,
+    donor_tid: i32,
+    donor_pos: i64,
+    donor_dir: Dir,
+    ins_is_first: bool,
+}
+
+/// Pair reciprocal breakend candidates (inter-chromosomal BND+BND, or intra-chromosomal
+/// DEL+DUP / INV+INV) that share an insertion site (`Plus` + `Minus` within a short gap)
+/// and bound a `<= 5000bp` donor segment on a partner contig, reconstructing them into
+/// sequence-resolved `SvType::Ins` candidates instead of emitting two false BND/DEL/DUP calls.
+/// Balanced reciprocal translocations (where `d_b <= d_a` and no insertion sequence) are preserved.
+pub fn reconstruct_templated_insertions(
+    cands: &mut Vec<SvCandidate>,
+    contigs: &[(String, i64)],
+    fasta: &FastaReader,
+) {
+    reconstruct_templated_insertions_with(cands, contigs, |chrom, beg, end| {
+        fasta.fetch(chrom, beg, end)
+    });
+}
+
+fn reconstruct_templated_insertions_with<F>(
+    cands: &mut Vec<SvCandidate>,
+    contigs: &[(String, i64)],
+    fetch: F,
+) where
+    F: Fn(&str, i64, i64) -> Option<Vec<u8>>,
+{
+    let n = cands.len();
+    let mut plus_ends: Vec<BndEndpoint> = Vec::new();
+    let mut minus_ends: Vec<BndEndpoint> = Vec::new();
+
+    for (idx, c) in cands.iter().enumerate() {
+        if !matches!(c.svtype, SvType::Bnd | SvType::Del | SvType::Dup | SvType::Inv) {
+            continue;
+        }
+        if c.sr_count + c.pe_count < 2 {
+            continue;
+        }
+        let sides = [
+            (c.tid1, c.pos1, c.dir1, c.tid2, c.pos2, c.dir2, true),
+            (c.tid2, c.pos2, c.dir2, c.tid1, c.pos1, c.dir1, false),
+        ];
+        for (it, ip, idir, dt, dp, ddir, is_first) in sides {
+            let ep = BndEndpoint {
+                cand_idx: idx,
+                ins_tid: it,
+                ins_pos: ip,
+                donor_tid: dt,
+                donor_pos: dp,
+                donor_dir: ddir,
+                ins_is_first: is_first,
+            };
+            if idir == Dir::Plus {
+                plus_ends.push(ep);
+            } else {
+                minus_ends.push(ep);
+            }
+        }
+    }
+
+    plus_ends.sort_by_key(|e| (e.ins_tid, e.ins_pos));
+    minus_ends.sort_by_key(|e| (e.ins_tid, e.ins_pos));
+
+    let mut consumed = vec![false; n];
+    let mut new_ins: Vec<SvCandidate> = Vec::new();
+
+    for pe in &plus_ends {
+        if consumed[pe.cand_idx] {
+            continue;
+        }
+        let a = &cands[pe.cand_idx];
+        let lo = minus_ends.partition_point(|m| (m.ins_tid, m.ins_pos) < (pe.ins_tid, pe.ins_pos - 250));
+        let mut best_match: Option<(usize, BndEndpoint, bool, i64)> = None; // (support_score, me, is_inverted, donor_span)
+
+        for me in &minus_ends[lo..] {
+            if me.ins_tid != pe.ins_tid || me.ins_pos > pe.ins_pos + 250 {
+                break;
+            }
+            if me.cand_idx == pe.cand_idx || consumed[me.cand_idx] {
+                continue;
+            }
+            if me.donor_tid != pe.donor_tid {
+                continue;
+            }
+            let b = &cands[me.cand_idx];
+            let max_gap = if !a.imprecise && !b.imprecise { 60 } else { 250 };
+            if (me.ins_pos - pe.ins_pos).abs() > max_gap {
+                continue;
+            }
+            // Intra-chromosomal templated insertion must come from a distinct donor locus (>= 200bp away)
+            // and have clean split-read anchoring on BOTH sides (prevents pairing imprecise PE segdups).
+            if pe.donor_tid == pe.ins_tid {
+                if (pe.donor_pos - pe.ins_pos).abs() < 200 || (me.donor_pos - me.ins_pos).abs() < 200
+                {
+                    continue;
+                }
+                if a.sr_count < 2 || b.sr_count < 2 {
+                    continue;
+                }
+            }
+
+            let ins_a = oriented_ins_seq(a, pe.ins_is_first);
+            let ins_b = oriented_ins_seq(b, me.ins_is_first);
+            let junc_ins_len = (ins_a.len() + ins_b.len()) as i64;
+
+            let (is_inv, donor_span) = if pe.donor_dir == Dir::Minus && me.donor_dir == Dir::Plus {
+                let span = me.donor_pos - pe.donor_pos + 1;
+                if me.donor_pos < pe.donor_pos - 15 || span > 5000 {
+                    continue;
+                }
+                // Guard against balanced reciprocal translocations (d_b <= d_a and no inserted seq)
+                if span.max(0) + junc_ins_len < 25 || (me.donor_pos < pe.donor_pos + 15 && junc_ins_len < 25) {
+                    continue;
+                }
+                (false, span)
+            } else if pe.donor_dir == Dir::Plus && me.donor_dir == Dir::Minus {
+                let span = pe.donor_pos - me.donor_pos + 1;
+                if pe.donor_pos < me.donor_pos - 15 || span > 5000 {
+                    continue;
+                }
+                if span.max(0) + junc_ins_len < 25 || (pe.donor_pos < me.donor_pos + 15 && junc_ins_len < 25) {
+                    continue;
+                }
+                (true, span)
+            } else {
+                continue;
+            };
+
+            let score = a.total_support() + b.total_support();
+            if best_match.is_none() || score > best_match.unwrap().0 {
+                best_match = Some((score, *me, is_inv, donor_span));
+            }
+        }
+
+        let Some((_, me, is_inv, donor_span)) = best_match else {
+            continue;
+        };
+
+        let a = &cands[pe.cand_idx];
+        let b = &cands[me.cand_idx];
+        let ins_chrom = &contigs[pe.ins_tid as usize].0;
+        let donor_chrom = &contigs[pe.donor_tid as usize].0;
+
+        // Require balanced support between the two sides so a stray weak cluster can never
+        // erase or hijack a strong somatic translocation.
+        let supp_a = a.total_support();
+        let supp_b = b.total_support();
+        let min_supp = supp_a.min(supp_b);
+        let max_supp = supp_a.max(supp_b);
+        if min_supp < 3 || min_supp * 4 < max_supp {
+            continue;
+        }
+
+        let both_sr_clean = a.sr_count >= 2
+            && b.sr_count >= 2
+            && a.mean_mapq >= 20.0
+            && b.mean_mapq >= 20.0
+            && a.sr_xa_count * 2 <= a.sr_count
+            && b.sr_xa_count * 2 <= b.sr_count;
+        let one_sr_long_clean = pe.donor_tid != pe.ins_tid
+            && (a.sr_count >= 2 || b.sr_count >= 2)
+            && donor_span >= 400
+            && a.mean_mapq >= 30.0
+            && b.mean_mapq >= 30.0
+            && a.pe_xa_count * 3 <= a.pe_count.max(1)
+            && b.pe_xa_count * 3 <= b.pe_count.max(1);
+
+        if !both_sr_clean && !one_sr_long_clean {
+            continue;
+        }
+
+        let donor_seq = if !is_inv {
+            if me.donor_pos >= pe.donor_pos {
+                match fetch(donor_chrom, pe.donor_pos, me.donor_pos) {
+                    Some(s) => s,
+                    None => continue,
+                }
+            } else {
+                Vec::new()
+            }
+        } else if pe.donor_pos >= me.donor_pos {
+            match fetch(donor_chrom, me.donor_pos, pe.donor_pos) {
+                Some(s) => revcomp(&s),
+                None => continue,
+            }
+        } else {
+            Vec::new()
+        };
+
+        let ins_a = oriented_ins_seq(a, pe.ins_is_first);
+        let ins_b = oriented_ins_seq(b, me.ins_is_first);
+        let mut inserted = Vec::with_capacity(ins_a.len() + donor_seq.len() + ins_b.len());
+        inserted.extend_from_slice(&ins_a);
+        inserted.extend_from_slice(&donor_seq);
+        inserted.extend_from_slice(&ins_b);
+
+        // Snap an imprecise PE-only coordinate to the precise SR coordinate so PE slop doesn't
+        // create a spurious reference deletion.
+        let (p_left, p_right) = match (a.imprecise, b.imprecise) {
+            (true, false) => ((me.ins_pos - 1).max(0), me.ins_pos),
+            (false, true) => (pe.ins_pos, pe.ins_pos + 1),
+            _ => (pe.ins_pos, me.ins_pos),
+        };
+
+        let pad = 20i64;
+        let win_s = (p_left.min(p_right) - pad).max(0);
+        let win_e = p_left.max(p_right) + pad;
+        let Some(ref_win) = fetch(ins_chrom, win_s, win_e) else {
+            continue;
+        };
+        let Some((final_pos, final_ref, final_alt)) =
+            build_templated_ins_allele(win_s, &ref_win, p_left, p_right, &inserted)
+        else {
+            continue;
+        };
+
+        let net_len = final_alt.len() as i64 - final_ref.len() as i64;
+        if net_len < 25 {
+            continue;
+        }
+        consumed[pe.cand_idx] = true;
+        consumed[me.cand_idx] = true;
+
+        let mut frags = a.frags.clone();
+        frags.extend_from_slice(&b.frags);
+        frags.sort_unstable();
+        frags.dedup();
+
+        new_ins.push(SvCandidate {
+            tid1: pe.ins_tid,
+            pos1: final_pos,
+            dir1: Dir::Plus,
+            tid2: pe.ins_tid,
+            pos2: final_pos + 1,
+            dir2: Dir::Minus,
+            svtype: SvType::Ins,
+            svlen: net_len,
+            ref_seq: final_ref,
+            alt_seq: final_alt,
+            sr_count: a.sr_count + b.sr_count,
+            pe_count: a.pe_count + b.pe_count,
+            fwd_sr: a.fwd_sr + b.fwd_sr,
+            rev_sr: a.rev_sr + b.rev_sr,
+            both_hi_mapq_sr: a.both_hi_mapq_sr + b.both_hi_mapq_sr,
+            frags,
+            max_mapq: a.max_mapq.max(b.max_mapq),
+            mean_mapq: a.mean_mapq.max(b.mean_mapq),
+            imprecise: a.imprecise || b.imprecise,
+            ..Default::default()
+        });
+    }
+
+    // Remove consumed breakends
+    let mut keep_idx = 0usize;
+    cands.retain(|_| {
+        let keep = !consumed[keep_idx];
+        keep_idx += 1;
+        keep
+    });
+
+    // Merge newly reconstructed templated insertions into any existing INS of similar length
+    // at the same locus (e.g. from a 3-segment spanning read), otherwise append.
+    for ins in new_ins {
+        let mut merged = false;
+        for existing in cands.iter_mut() {
+            let len_tol = (existing.svlen.abs().max(ins.svlen.abs()) / 3).max(30);
+            if existing.svtype == SvType::Ins
+                && existing.tid1 == ins.tid1
+                && (existing.pos1 - ins.pos1).abs() <= 100
+                && (existing.svlen - ins.svlen).abs() <= len_tol
+            {
+                let ins_better = !existing.asm_validated
+                    && (existing.alt_seq.is_empty()
+                        || ins.total_support() > existing.total_support());
+                existing.sr_count += ins.sr_count;
+                existing.pe_count += ins.pe_count;
+                existing.merge_frags(&ins.frags);
+                existing.max_mapq = existing.max_mapq.max(ins.max_mapq);
+                existing.mean_mapq = existing.mean_mapq.max(ins.mean_mapq);
+                if ins_better {
+                    existing.pos1 = ins.pos1;
+                    existing.ref_seq = ins.ref_seq.clone();
+                    existing.alt_seq = ins.alt_seq.clone();
+                    existing.svlen = ins.svlen;
+                }
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            cands.push(ins);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,5 +1094,153 @@ mod tests {
         };
         let kept2 = dedup_candidates(vec![a60, a300]);
         assert_eq!(kept2.len(), 2);
+    }
+
+    #[test]
+    fn test_reciprocal_bnd_to_templated_ins_forward_and_inverted() {
+        let contigs = vec![("chr1".to_string(), 10000), ("chr2".to_string(), 10000)];
+        let chr1_seq = vec![b'A'; 500];
+        // Donor sequence on chr2[100..150] (50bp non-palindromic)
+        let mut chr2_seq = vec![b'G'; 500];
+        let donor = b"CAGTGGTCATAGCTTGAACCGGTTATCCGGAATGCTAGCATCGATCGATC"; // 50bp
+        chr2_seq[100..150].copy_from_slice(donor);
+
+        let fetch = |chrom: &str, beg: i64, end: i64| -> Option<Vec<u8>> {
+            let s = if chrom == "chr1" { &chr1_seq } else { &chr2_seq };
+            Some(s[beg as usize..=end as usize].to_vec())
+        };
+
+        // Case 1: Forward inter-chromosomal templated insertion on chr1:200 from chr2:100..=149
+        let c1 = SvCandidate {
+            tid1: 0, pos1: 200, dir1: Dir::Plus,
+            tid2: 1, pos2: 100, dir2: Dir::Minus,
+            svtype: SvType::Bnd, sr_count: 5, frags: vec![1, 2, 3, 4, 5], max_mapq: 60, mean_mapq: 55.0,
+            ..Default::default()
+        };
+        let c2 = SvCandidate {
+            tid1: 0, pos1: 201, dir1: Dir::Minus,
+            tid2: 1, pos2: 149, dir2: Dir::Plus,
+            svtype: SvType::Bnd, sr_count: 4, frags: vec![6, 7, 8, 9], max_mapq: 60, mean_mapq: 55.0,
+            ..Default::default()
+        };
+        let mut cands = vec![c1, c2];
+        reconstruct_templated_insertions_with(&mut cands, &contigs, fetch);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].svtype, SvType::Ins);
+        assert_eq!(cands[0].svlen, 50);
+        assert_eq!(&cands[0].alt_seq[1..], donor);
+        assert_eq!(cands[0].frags.len(), 9);
+
+        // Case 2: Inverted inter-chromosomal templated insertion on chr1:200 from chr2:100..=149
+        // Junction 1: (chr1:200, Plus) <-> (chr2:149, Plus)
+        // Junction 2: (chr1:201, Minus) <-> (chr2:100, Minus)
+        let ic1 = SvCandidate {
+            tid1: 0, pos1: 200, dir1: Dir::Plus,
+            tid2: 1, pos2: 149, dir2: Dir::Plus,
+            svtype: SvType::Bnd, sr_count: 5, frags: vec![1, 2, 3, 4, 5], max_mapq: 60, mean_mapq: 55.0,
+            ..Default::default()
+        };
+        let ic2 = SvCandidate {
+            tid1: 0, pos1: 201, dir1: Dir::Minus,
+            tid2: 1, pos2: 100, dir2: Dir::Minus,
+            svtype: SvType::Bnd, sr_count: 4, frags: vec![6, 7, 8, 9], max_mapq: 60, mean_mapq: 55.0,
+            ..Default::default()
+        };
+        let mut icands = vec![ic1, ic2];
+        reconstruct_templated_insertions_with(&mut icands, &contigs, fetch);
+        assert_eq!(icands.len(), 1);
+        assert_eq!(icands[0].svtype, SvType::Ins);
+        assert_eq!(icands[0].svlen, 50);
+        assert_eq!(&icands[0].alt_seq[1..], revcomp(donor).as_slice());
+    }
+
+    #[test]
+    fn test_balanced_reciprocal_translocation_is_not_converted_to_ins() {
+        let contigs = vec![("chr1".to_string(), 10000), ("chr2".to_string(), 10000)];
+        let seq = vec![b'A'; 500];
+        let fetch = |_c: &str, beg: i64, end: i64| -> Option<Vec<u8>> {
+            Some(seq[beg as usize..=end as usize].to_vec())
+        };
+        // Balanced translocation: chr1:200+ -> chr2:300- AND chr1:201- -> chr2:299+
+        let t1 = SvCandidate {
+            tid1: 0, pos1: 200, dir1: Dir::Plus,
+            tid2: 1, pos2: 300, dir2: Dir::Minus,
+            svtype: SvType::Bnd, sr_count: 8, pe_count: 10, frags: (1..=18).collect(),
+            ..Default::default()
+        };
+        let t2 = SvCandidate {
+            tid1: 0, pos1: 201, dir1: Dir::Minus,
+            tid2: 1, pos2: 299, dir2: Dir::Plus,
+            svtype: SvType::Bnd, sr_count: 8, pe_count: 10, frags: (19..=36).collect(),
+            ..Default::default()
+        };
+        let mut cands = vec![t1, t2];
+        reconstruct_templated_insertions_with(&mut cands, &contigs, fetch);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].svtype, SvType::Bnd);
+        assert_eq!(cands[1].svtype, SvType::Bnd);
+    }
+
+    #[test]
+    fn test_weak_partner_does_not_erase_strong_translocation() {
+        let contigs = vec![("chr1".to_string(), 10000), ("chr2".to_string(), 10000)];
+        let seq = vec![b'A'; 5000];
+        let fetch = |_c: &str, beg: i64, end: i64| -> Option<Vec<u8>> {
+            Some(seq[beg as usize..=end as usize].to_vec())
+        };
+        let strong = SvCandidate {
+            tid1: 0, pos1: 1000, dir1: Dir::Plus,
+            tid2: 1, pos2: 500, dir2: Dir::Minus,
+            svtype: SvType::Bnd, sr_count: 10, pe_count: 20, frags: (1..=30).collect(),
+            max_mapq: 60, mean_mapq: 60.0,
+            ..Default::default()
+        };
+        // Weak 3-pair noisy partner 200bp away with MAPQ 28 or MAPQ 40
+        for partner_mq in [28.0f32, 40.0f32] {
+            let weak = SvCandidate {
+                tid1: 0, pos1: 1200, dir1: Dir::Minus,
+                tid2: 1, pos2: 2500, dir2: Dir::Plus,
+                svtype: SvType::Bnd, sr_count: 0, pe_count: 3, frags: vec![101, 102, 103],
+                max_mapq: partner_mq as u8, mean_mapq: partner_mq, imprecise: true,
+                ..Default::default()
+            };
+            let mut cands = vec![strong.clone(), weak];
+            reconstruct_templated_insertions_with(&mut cands, &contigs, fetch);
+            assert_eq!(cands.len(), 2, "weak partner (mq={}) must not erase strong BND", partner_mq);
+            assert_eq!(cands[0].svtype, SvType::Bnd);
+        }
+    }
+
+    #[test]
+    fn test_templated_ins_does_not_merge_into_different_length_ins() {
+        let contigs = vec![("chr1".to_string(), 10000), ("chr2".to_string(), 10000)];
+        let seq = vec![b'C'; 5000];
+        let fetch = |_c: &str, beg: i64, end: i64| -> Option<Vec<u8>> {
+            Some(seq[beg as usize..=end as usize].to_vec())
+        };
+        let small_ins = SvCandidate {
+            tid1: 0, pos1: 500, tid2: 0, pos2: 501,
+            svtype: SvType::Ins, svlen: 30,
+            ref_seq: b"C".to_vec(), alt_seq: vec![b'C'; 31],
+            cigar_count: 5, frags: (1..=5).collect(), max_mapq: 60, mean_mapq: 60.0,
+            ..Default::default()
+        };
+        let b1 = SvCandidate {
+            tid1: 0, pos1: 540, dir1: Dir::Plus,
+            tid2: 1, pos2: 100, dir2: Dir::Minus,
+            svtype: SvType::Bnd, sr_count: 6, frags: (10..=15).collect(), max_mapq: 60, mean_mapq: 60.0,
+            ..Default::default()
+        };
+        let b2 = SvCandidate {
+            tid1: 0, pos1: 541, dir1: Dir::Minus,
+            tid2: 1, pos2: 1099, dir2: Dir::Plus,
+            svtype: SvType::Bnd, sr_count: 6, frags: (20..=25).collect(), max_mapq: 60, mean_mapq: 60.0,
+            ..Default::default()
+        };
+        let mut cands = vec![small_ins, b1, b2];
+        reconstruct_templated_insertions_with(&mut cands, &contigs, fetch);
+        assert_eq!(cands.len(), 2);
+        let lens: Vec<i64> = cands.iter().map(|c| c.svlen).collect();
+        assert!(lens.contains(&30) && lens.contains(&1000), "lens={:?}", lens);
     }
 }
