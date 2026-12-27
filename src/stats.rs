@@ -10,7 +10,7 @@ pub struct SampleProfile {
     pub isize_sd: f64,
     pub isize_max: i64,
     pub mean_depth: f64,
-    /// Call diploid germline alleles; false when a matched normal is given.
+    /// True when no matched normal is given (germline / tumor-only mode).
     pub germline: bool,
 }
 

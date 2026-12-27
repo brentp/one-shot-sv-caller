@@ -42,6 +42,7 @@ extern "C" {
 
     fn ossv_fai_open(path: *const c_char) -> *mut FaidxT;
     fn ossv_fai_close(fai: *mut FaidxT);
+    fn ossv_fai_has_seq(fai: *const FaidxT, chrom: *const c_char) -> c_int;
     fn ossv_fai_fetch(
         fai: *const FaidxT,
         chrom: *const c_char,
@@ -242,6 +243,13 @@ impl FastaReader {
         Ok(Self { ptr })
     }
 
+    pub fn has_seq(&self, chrom: &str) -> bool {
+        let Ok(c) = CString::new(chrom) else {
+            return false;
+        };
+        unsafe { ossv_fai_has_seq(self.ptr, c.as_ptr()) != 0 }
+    }
+
     /// Fetch 0-based inclusive `[beg, end]` (clamped by htslib). Returns uppercase ASCII bytes.
     pub fn fetch(&self, chrom: &str, beg: i64, end: i64) -> Option<Vec<u8>> {
         if end < beg || beg < 0 {
@@ -322,4 +330,26 @@ pub fn parallel(
         let handles: Vec<_> = (0..threads.min(n)).map(|_| scope.spawn(run)).collect();
         handles.into_iter().try_for_each(|h| h.join().expect("worker panicked"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn fasta_fetch_missing_contig_returns_none() {
+        let dir = std::env::temp_dir().join(format!("ossv_fai_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("test.fa");
+        let fai = dir.join("test.fa.fai");
+        fs::write(&fa, ">chr1\nACGTACGTAC\n").unwrap();
+        fs::write(&fai, "chr1\t10\t6\t10\t11\n").unwrap();
+        let reader = FastaReader::open(fa.to_str().unwrap()).unwrap();
+        assert!(reader.has_seq("chr1"));
+        assert!(!reader.has_seq("chrUn_decoy"));
+        assert_eq!(reader.fetch("chr1", 0, 3), Some(b"ACGT".to_vec()));
+        assert_eq!(reader.fetch("chrUn_decoy", 0, 3), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -123,7 +123,16 @@ void ossv_fai_close(faidx_t *fai) {
     if (fai) fai_destroy(fai);
 }
 
+int ossv_fai_has_seq(const faidx_t *fai, const char *chrom) {
+    return faidx_has_seq(fai, chrom) ? 1 : 0;
+}
+
 char *ossv_fai_fetch(const faidx_t *fai, const char *chrom, int64_t beg, int64_t end, int64_t *out_len) {
+    /* Guard against missing alt/decoy contigs so htslib does not spam stderr warnings. */
+    if (!faidx_has_seq(fai, chrom)) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
     hts_pos_t len = 0;
     char *seq = faidx_fetch_seq64(fai, chrom, (hts_pos_t)beg, (hts_pos_t)end, &len);
     if (out_len) *out_len = (int64_t)len;

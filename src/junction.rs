@@ -6,10 +6,10 @@
 
 use crate::cluster::{SvCandidate, SvType};
 use crate::evidence::{local_read, Dir};
-use crate::filter::{genotype, has_sufficient_support};
+use crate::filter::{genotype, has_sufficient_support, needs_pairs};
 use crate::hts::{
     revcomp, BamReader, FastaReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FPAIRED, BAM_FQCFAIL, BAM_FREVERSE,
-    BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP,
+    BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP, CIGAR_H, CIGAR_S,
 };
 use crate::local_asm::{FxHashMap, HapIndex, LocalRead};
 use crate::repeat_asm::{repeat_interval, MAX_CORE};
@@ -34,7 +34,7 @@ const LENGTH_LLR: f64 = 7.0;
 /// Reads with at least this MAPQ are mapped uniquely.
 const MIN_UNIQUE_MAPQ: u8 = 20;
 /// One in so many alternate fragments must have such a read at either breakend, or the breakend may be any copy of a
-/// mobile element or paralog. A matched normal reveals those instead.
+/// mobile element or paralog. Applied to all rescued calls except `VNTR_DUP_ARTIFACT`, where a matched normal decides.
 const UNIQUE_SHARE: usize = 4;
 
 /// Filters that judge a candidate by its surroundings, by the mapping of its reads, or by a lack of read pairs. The
@@ -51,8 +51,9 @@ const INDIRECT: [&str; 10] = [
     "VNTR_DUP_ARTIFACT",
     "LOW_VAF_MATE",
 ];
-/// The ones among them that miss read pairs, so the junction test has to find some.
-const NO_PAIRS: [&str; 2] = ["SR_ONLY_REARR", "NO_PE_LARGE_SV"];
+/// Minimum breakend-facing clip length and MAPQ for an `SA:Z:` split read on an imprecise junction.
+const MIN_SA_CLIP: u32 = 10;
+const MIN_SA_MAPQ: u8 = 15;
 /// The one that is only overruled if a matched normal can tell a new copy of a repeat from a germline one.
 const NEEDS_NORMAL: &str = "VNTR_DUP_ARTIFACT";
 
@@ -84,6 +85,8 @@ impl Side {
 /// A candidate as a junction between two breakends.
 struct Junction {
     sides: [Side; 2],
+    /// Contig names of both sides, populated only when `alt` is absent (for `SA:Z:` matching).
+    names: Option<[String; 2]>,
     /// One haplotype if the windows of both sides overlap, else one per side.
     refs: Vec<HapIndex>,
     /// Absent if the breakpoints are only known from read pairs.
@@ -169,7 +172,8 @@ impl Junction {
             [Dir::Plus, Dir::Minus] if sides[0].tid == sides[1].tid => pos2 - c.pos1 - 1 - ins.len() as i64,
             _ => 0,
         };
-        Some(Self { sides, refs: refs.into_iter().map(HapIndex::new).collect(), alt, net_loss })
+        let names = alt.is_none().then(|| [contigs[c.tid1 as usize].0.clone(), contigs[c.tid2 as usize].0.clone()]);
+        Some(Self { sides, names, refs: refs.into_iter().map(HapIndex::new).collect(), alt, net_loss })
     }
 
     /// Does a pair face the junction from side `i` with its mate at the other side, closer together across
@@ -186,6 +190,52 @@ impl Junction {
         }
         let inward = read.1 != mate.1 && if read.1 { mate.0 <= read.0 } else { mate.0 >= read.0 };
         near.tid != far.tid || !inward || (mate.0 - read.0).abs() + len > profile.isize_max
+    }
+
+    /// Does a clipped read `(pos, is_rev, mapq)` near side `i` have an `SA:Z:` segment pointing near
+    /// the partner breakend with compatible strand orientation and at least one reliably mapped side?
+    fn sa_spans(
+        &self,
+        i: usize,
+        read: (i64, bool, u8),
+        cigar: &[u32],
+        sa: &str,
+        profile: &SampleProfile,
+    ) -> bool {
+        let (read_pos, read_rev, read_mapq) = read;
+        let Some(names) = &self.names else { return false };
+        let (near, far) = (&self.sides[i], &self.sides[1 - i]);
+        let tol = if near.tid == far.tid {
+            profile.isize_max.min((far.pos - near.pos).abs() / 2)
+        } else {
+            profile.isize_max
+        };
+        if (read_pos - near.pos).abs() > tol {
+            return false;
+        }
+        // Require a clip on the breakend-facing end of the primary read
+        let edge = if near.dir == Dir::Plus { cigar.last() } else { cigar.first() };
+        if !edge.is_some_and(|&c| matches!(c & 0xF, CIGAR_S | CIGAR_H) && (c >> 4) >= MIN_SA_CLIP) {
+            return false;
+        }
+        let other_name = &names[1 - i];
+        let expect_flip = near.dir == far.dir;
+        sa.split(';').any(|entry| {
+            let mut parts = entry.split(',');
+            let Some(rname) = parts.next() else { return false };
+            let Some(pos) = parts.next().and_then(|p| p.parse::<i64>().ok()) else { return false };
+            let Some(sa_rev) = parts.next().and_then(|s| match s {
+                "+" => Some(false),
+                "-" => Some(true),
+                _ => None,
+            }) else { return false };
+            let _cigar = parts.next();
+            let sa_mapq = parts.next().and_then(|m| m.parse::<u8>().ok()).unwrap_or(0);
+            rname == other_name
+                && (pos - 1 - far.pos).abs() <= tol
+                && (sa_rev != read_rev) == expect_flip
+                && read_mapq.max(sa_mapq) >= MIN_SA_MAPQ
+        })
     }
 
     /// `(prefers alternate, prefers reference)` for one read.
@@ -258,12 +308,22 @@ impl Junction {
                         frags.entry(reader.qname_hash()).or_default().alt = true;
                     }
                 }
+                let sa_hit = self.alt.is_none()
+                    && (flag & BAM_FUNMAP) == 0
+                    && reader.aux_str(b"SA").is_some_and(|sa| {
+                        let read = (reader.pos(), flag & BAM_FREVERSE != 0, reader.mapq());
+                        let cig = reader.cigar();
+                        here.clone().any(|j| self.sa_spans(j, read, cig, sa, profile))
+                    });
+                if sa_hit {
+                    frags.entry(reader.qname_hash()).or_default().alt = true;
+                }
                 if reader.pos() >= side.window.1 {
                     continue;
                 }
                 let Some(r) = local_read(reader, Vec::new()).filter(|r| r.ref_end > side.window.0) else { continue };
                 reads += 1;
-                let (alt, reference) = self.prefers(&r, side);
+                let (alt, reference) = if sa_hit { (false, false) } else { self.prefers(&r, side) };
                 let f = frags.entry(r.qhash).or_default();
                 f.alt |= alt;
                 f.exact |= alt;
@@ -358,10 +418,13 @@ fn classify(tumor: &Counts, normal: Option<&Counts>, min_support: usize, min_len
 /// only fragment lengths across a deletion can tell apart. The later checks of `filter_and_genotype` (mates, allele
 /// fraction) are skipped on purpose: the recount replaces them.
 fn min_support(c: &SvCandidate, has_normal: bool, profile: &SampleProfile) -> Option<usize> {
-    let has_length = c.svtype == SvType::Del && changes_length(c.svlen.abs() - c.ins_seq.len() as i64, profile);
+    let has_length = c.svtype == SvType::Del
+        && changes_length(c.svlen.abs() - c.ins_seq.len() as i64, profile)
+        && !needs_pairs(c, profile);
     match c.filter {
-        // Alleles from repeat assembly were chosen by the likelihood of all local fragments
-        _ if c.repeat.is_some() => None,
+        // Alleles from repeat assembly were chosen by the likelihood of all local fragments;
+        // when a matched normal is present, test passing calls to separate somatic from germline.
+        _ if c.repeat.is_some() && !has_normal => None,
         "PASS" => Some(profile.min_sr_support()),
         _ if c.imprecise => None,
         "LOW_SUPPORT" if c.exact_support() >= 2 && (c.pe_count >= 2 || has_length) => Some(profile.min_combined_support()),
@@ -419,12 +482,21 @@ pub fn test_junctions(
             let filter = match (sample, matched) {
                 // Pairs alone may belong to another junction nearby
                 (Some(t), _) if c.filter != "PASS" && t.exact < 2 => "UNCONFIRMED_ALLELE",
-                (Some(t), _) if NO_PAIRS.contains(&c.filter) && t.alt - t.exact < 2 => "UNCONFIRMED_ALLELE",
-                (Some(t), Ok(None)) if c.filter != "PASS" && is_ambiguous(&t) => "AMBIGUOUS_BREAKEND",
+                (Some(t), _)
+                    if (c.filter == "SR_ONLY_REARR" || (c.filter != "PASS" && needs_pairs(c, profile)))
+                        && t.alt - t.exact < 2 =>
+                {
+                    "UNCONFIRMED_ALLELE"
+                }
                 (Some(t), Ok(n)) => {
                     // Reference fragments per breakend
                     seen = (t.alt, t.reference / junction.refs.len());
-                    classify(&t, n.as_ref(), min_support, junction.min_length_llr(profile))
+                    match classify(&t, n.as_ref(), min_support, junction.min_length_llr(profile)) {
+                        "PASS" if c.filter != "PASS" && c.filter != NEEDS_NORMAL && is_ambiguous(&t) => {
+                            "AMBIGUOUS_BREAKEND"
+                        }
+                        verdict => verdict,
+                    }
                 }
                 (None, _) => "HIGH_DEPTH",
                 (_, Err(reason)) => reason,
@@ -478,9 +550,11 @@ mod tests {
             if dirs[i] == Dir::Plus { &seq[..=at] } else { &seq[at..] }
         };
         let lost = pos[1] - pos[0] - 1 - ins.map_or(0, |x| x.len() as i64);
+        let names = ins.is_none().then(|| [0, 1].map(|i| format!("c{}", i.min(last))));
         Junction {
             net_loss: if dirs == [Dir::Plus, Dir::Minus] { lost } else { 0 },
             sides,
+            names,
             refs: contigs.iter().map(|s| HapIndex::new(s.to_vec())).collect(),
             alt: ins.map(|x| HapIndex::new(join(dirs, arm(0), x, arm(1)))),
         }
@@ -606,6 +680,41 @@ mod tests {
         // A copy more of a tandem repeat is somatic only if the normal lacks it
         let vntr = SvCandidate { filter: "VNTR_DUP_ARTIFACT", sr_count: 9, ..Default::default() };
         assert_eq!([false, true].map(|normal| min_support(&vntr, normal, &p)), [None, Some(3)]);
+        // A large deletion (> isize_max + 300) cannot be rescued from LOW_SUPPORT without read pairs
+        let huge = SvCandidate { filter: "LOW_SUPPORT", svlen: -50_000, sr_count: 3, pe_count: 0, ..Default::default() };
+        assert_eq!(min_support(&huge, false, &p), None);
+        assert_eq!(min_support(&huge, true, &p), None);
+        assert!(needs_pairs(&huge, &p));
+        // Repeat assembly calls are skipped in germline/TO mode, but tested when a matched normal is present
+        let rep = SvCandidate {
+            filter: "PASS",
+            repeat: Some(crate::repeat_asm::RepeatCall { gt: "0/1", support: 8, margin: 12.0, prob: 0.6 }),
+            ..Default::default()
+        };
+        assert_eq!(min_support(&rep, false, &p), None);
+        assert_eq!(min_support(&rep, true, &p), Some(3));
+    }
+
+    #[test]
+    fn imprecise_sa_spans_matches_partner_breakend() {
+        let p = SampleProfile::default();
+        let seq = dna(20_000, 7);
+        let right_clip = [(90 << 4) | 0, (60 << 4) | CIGAR_S];
+        let left_clip = [(60 << 4) | CIGAR_S, (90 << 4) | 0];
+        let no_clip = [(150 << 4) | 0];
+        // Inverted (Plus, Plus) BND: requires right clip on side 0 and opposite strand on SA
+        let bnd = junction(&[&seq, &seq], [5000, 9000], [Dir::Plus, Dir::Plus], None);
+        assert!(bnd.sa_spans(0, (4950, true, 60), &right_clip, "c1,9050,+,50M100S,0,0;", &p));
+        assert!(!bnd.sa_spans(0, (4950, false, 60), &right_clip, "c1,9050,+,50M100S,0,0;", &p)); // wrong strand
+        assert!(!bnd.sa_spans(0, (4950, true, 60), &left_clip, "c1,9050,+,50M100S,0,0;", &p)); // wrong clip side
+        assert!(!bnd.sa_spans(0, (4950, true, 60), &no_clip, "c1,9050,+,50M100S,0,0;", &p)); // unclipped
+        assert!(!bnd.sa_spans(0, (4950, true, 5), &right_clip, "c1,9050,+,50M100S,0,0;", &p)); // low mapq both sides
+        assert!(!bnd.sa_spans(0, (4950, true, 60), &right_clip, "c1,15000,+,50M100S,0,0;", &p)); // far partner
+        // Same-strand (Plus, Minus) DEL: requires same strand on SA and disjoint breakend windows
+        let del = junction(&[&seq], [5000, 6000], [Dir::Plus, Dir::Minus], None);
+        assert!(del.sa_spans(0, (4950, false, 60), &right_clip, "c0,6020,+,50M100S,0,0;", &p));
+        assert!(!del.sa_spans(0, (4950, false, 60), &right_clip, "c0,6020,-,50M100S,0,0;", &p)); // wrong strand
+        assert!(!del.sa_spans(0, (4950, false, 60), &right_clip, "c0,5020,+,50M100S,0,0;", &p)); // same breakend
     }
 
     #[test]

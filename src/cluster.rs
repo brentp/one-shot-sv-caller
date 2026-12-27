@@ -676,13 +676,25 @@ pub fn call_contig_candidates(
         }
     }
 
-    // Alleles from repeat assembly replace indel candidates around them
+    // Alleles from repeat assembly replace indel candidates around them. With a matched normal,
+    // only drop candidates representing the same allele so a distinct somatic indel near a germline
+    // repeat is preserved for the junction test.
     let mut out = dedup_candidates(cands);
     out.retain(|c| {
         !matches!(c.svtype, SvType::Ins | SvType::Del | SvType::Dup)
             || c.svlen.abs() > MAX_CORE as i64
             || !repeat_svs.iter().any(|a| {
-                a.repeat.as_ref().is_some_and(|r| r.prob >= MIN_CALL_PROB) && (a.pos - c.pos1).abs() < 500
+                if !a.repeat.as_ref().is_some_and(|r| r.prob >= MIN_CALL_PROB) {
+                    return false;
+                }
+                if profile.germline {
+                    (a.pos - c.pos1).abs() < 500
+                } else {
+                    let net = a.alt_seq.len() as i64 - a.ref_seq.len() as i64;
+                    (net > 0) == (c.svtype != SvType::Del)
+                        && (a.pos - c.pos1).abs() <= 300
+                        && (net.abs() - c.svlen.abs()).abs() * 5 <= net.abs().max(c.svlen.abs())
+                }
             })
     });
     out.extend(repeat_svs.into_iter().map(|a| {

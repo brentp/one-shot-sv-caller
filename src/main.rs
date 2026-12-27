@@ -176,6 +176,20 @@ fn main() {
     };
     drop(reader);
 
+    let fasta_check = FastaReader::open(&cfg.ref_fa).expect("open fasta");
+    if let Some(name) = target_regions
+        .iter()
+        .map(|&(tid, _, _)| contigs[tid as usize].0.as_str())
+        .find(|name| !fasta_check.has_seq(name))
+    {
+        eprintln!(
+            "Error: target contig '{}' from BAM was not found in FASTA '{}' (check chr prefix / reference match)",
+            name, cfg.ref_fa
+        );
+        std::process::exit(1);
+    }
+    drop(fasta_check);
+
     eprintln!(
         "[ossv] Profiling sample library across {} target region(s)...",
         target_regions.len()
@@ -212,6 +226,7 @@ fn main() {
         let chrom = &contigs[*tid as usize].0;
         let ev = extract_evidence(
             reader, *tid, chrom, range.clone(), span.clone(), fasta, &profile, &name_to_tid, &valid_tids,
+            &target_regions,
         )?;
         let mut parts = {
             let mut parts = scanned[*chunk].lock().unwrap();

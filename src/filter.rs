@@ -22,6 +22,20 @@ pub fn has_sufficient_support(cand: &SvCandidate, profile: &SampleProfile) -> bo
         || (exact >= 2 && cand.pe_count >= 2 && total >= min_comb)
 }
 
+/// Does this SV require discordant read-pair support in a paired-end library?
+pub fn needs_pairs(c: &SvCandidate, profile: &SampleProfile) -> bool {
+    let has_pe_lib = profile.isize_median > 1.5 * profile.read_len as f64;
+    let large = profile.isize_max + 2 * profile.read_len;
+    has_pe_lib
+        && match c.svtype {
+            SvType::Bnd => true,
+            SvType::Inv => (c.pos2 - c.pos1).abs() >= profile.isize_max,
+            SvType::Del => c.svlen.abs() >= large,
+            SvType::Dup => c.svlen.abs() >= large && c.both_hi_mapq_sr < profile.min_sr_support(),
+            SvType::Ins => false,
+        }
+}
+
 /// Per-breakend alignment statistics collected in a single indexed BAM seek.
 #[derive(Debug, Default)]
 pub struct BreakendProbe {
@@ -564,12 +578,7 @@ pub fn filter_and_genotype(
                 continue;
             }
         }
-        if matches!(c.svtype, SvType::Del | SvType::Dup)
-            && c.pe_count == 0
-            && has_pe_lib
-            && abs_len >= profile.isize_max + 300
-            && (c.svtype == SvType::Del || c.both_hi_mapq_sr < min_sr)
-        {
+        if c.pe_count == 0 && needs_pairs(c, profile) {
             c.filter = "NO_PE_LARGE_SV";
             continue;
         }

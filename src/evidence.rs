@@ -475,7 +475,7 @@ fn flush_ready_loci(
         let (start, end) = (front.start, front.end);
         let margin = MAX_CORE as i64 + flank;
         let big_s = (start - margin).max(0);
-        let big = if profile.germline { fasta.fetch(chrom, big_s, end + margin) } else { None }.unwrap_or_default();
+        let big = fasta.fetch(chrom, big_s, end + margin).unwrap_or_default();
         let (cs, ce) = if big.is_empty() {
             (0, 0)
         } else {
@@ -498,9 +498,16 @@ fn flush_ready_loci(
             let ref_win = &big[ws..we];
             let win_start = big_s + ws as i64;
             let reads = gather(win_start, big_s + we as i64);
-            // Collapsed paralogs are not diploid
+            // Collapsed paralogs are not diploid; in tumor-normal mode fall back to local assembly
+            // so amplified tumor regions are not dropped silently.
             let max_reads = 2.0 * profile.mean_depth * ref_win.len() as f64 / profile.read_len as f64;
             if reads.len() as f64 > max_reads {
+                if !profile.germline {
+                    let window = ((start - ASM_FLANK).max(0), end + ASM_FLANK);
+                    if let Some(ref_win) = fasta.fetch(chrom, window.0, window.1 - 1) {
+                        out.append(&mut assemble_locus_with_ref(tid, window.0, &ref_win, gather(window.0, window.1), profile));
+                    }
+                }
                 continue;
             }
             let loc = RepeatLocus { win_start, ref_win, core: (cs - ws, ce - ws) };
@@ -518,6 +525,23 @@ fn flush_ready_loci(
     }
 }
 
+/// Emit a discordant pair from `(tid, pos)` if it is the canonical first read, or if its mate
+/// `(mtid, mpos)` lies outside `scanned_regions` (a mate inside a chunk's scan margin may cause
+/// both ends to be emitted, which `cluster_pairs_and_merge` deduplicates by `qhash`).
+fn should_emit_pair(
+    tid: i32,
+    pos: i64,
+    mtid: i32,
+    mpos: i64,
+    is_read1: bool,
+    scanned_regions: &[(i32, i64, i64)],
+) -> bool {
+    ((tid, pos) < (mtid, mpos) || (tid == mtid && pos == mpos && is_read1))
+        || !scanned_regions
+            .iter()
+            .any(|&(rt, rs, re)| rt == mtid && mpos >= rs && mpos < re)
+}
+
 /// Evidence from the reads that start in `range`, which starts on a depth bin and is part of a chunk with
 /// its margins. Calls and active loci belong to it if they start in `range` within `chunk` itself.
 pub fn extract_evidence(
@@ -530,6 +554,7 @@ pub fn extract_evidence(
     profile: &SampleProfile,
     name_to_tid: &HashMap<String, i32>,
     valid_tids: &[bool],
+    scanned_regions: &[(i32, i64, i64)],
 ) -> Result<ChunkEvidence, String> {
     let buf_span = read_margin(profile);
     let owned = range.start.max(chunk.start)..range.end.min(chunk.end);
@@ -945,9 +970,7 @@ pub fn extract_evidence(
             if mtid < 0 || (mtid as usize) >= valid_tids.len() || !valid_tids[mtid as usize] {
                 continue;
             }
-            let is_first = (tid, pos) < (mtid, mpos)
-                || (tid == mtid && pos == mpos && (flag & BAM_FREAD1) != 0);
-            if !is_first {
+            if !should_emit_pair(tid, pos, mtid, mpos, (flag & BAM_FREAD1) != 0, scanned_regions) {
                 continue;
             }
             let mate_rev = (flag & BAM_FMREVERSE) != 0;
@@ -961,11 +984,16 @@ pub fn extract_evidence(
             };
 
             if tid == mtid {
-                let span = (mpos - pos).abs() + profile.read_len;
-                let is_del = dir1 == Dir::Plus && dir2 == Dir::Minus && span > profile.isize_max;
+                let (lp, ld, rp, rd) = if pos <= mpos {
+                    (pos, dir1, mpos, dir2)
+                } else {
+                    (mpos, dir2, pos, dir1)
+                };
+                let span = (rp - lp) + profile.read_len;
+                let is_del = ld == Dir::Plus && rd == Dir::Minus && span > profile.isize_max;
                 let is_dup =
-                    dir1 == Dir::Minus && dir2 == Dir::Plus && (mpos - pos) > profile.read_len;
-                let is_inv = dir1 == dir2 && (mpos - pos) > 50;
+                    ld == Dir::Minus && rd == Dir::Plus && (rp - lp) > profile.read_len;
+                let is_inv = ld == rd && (rp - lp) > 50;
                 if is_del || is_dup || is_inv {
                     let has_xa = *xa_cache.get_or_insert_with(|| reader.aux_str(b"XA").is_some());
                     let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
@@ -1101,5 +1129,19 @@ mod tests {
         assert_eq!(ins.pos1, 1047);
         assert_eq!(ins.ins_seq.len(), 66);
         assert!(ins.ins_seq.starts_with(b"GTTTTTTAC"));
+    }
+
+    #[test]
+    fn test_should_emit_pair_handles_unscanned_mate_regions() {
+        // Scanning only contig 19 (e.g. --region 20): mates on contig 14 MUST still be emitted
+        let only_chr20 = [(19, 0, 60_000_000)];
+        assert!(should_emit_pair(19, 37_000_000, 14, 23_000_000, false, &only_chr20));
+        // Intra-contig mates inside the same scanned region still emit only once (first mate)
+        assert!(should_emit_pair(19, 10_000, 19, 50_000, false, &only_chr20));
+        assert!(!should_emit_pair(19, 50_000, 19, 10_000, false, &only_chr20));
+        // Whole-genome (both contigs scanned): inter-chromosomal pair emits only from lower tid
+        let both = [(14, 0, 100_000_000), (19, 0, 60_000_000)];
+        assert!(should_emit_pair(14, 23_000_000, 19, 37_000_000, false, &both));
+        assert!(!should_emit_pair(19, 37_000_000, 14, 23_000_000, false, &both));
     }
 }
