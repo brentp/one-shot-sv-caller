@@ -3,3 +3,7 @@ commit-id,idea evaluated,precision,recall,benchmark
 6a30b1a,Local de Bruijn graph haplotype assembly + read-to-haplotype validation (50-800bp DEL/INS),61.29,18.80,HG002
 06c5ce6,Precision overhaul: templated INS reconstruction + two-sided MAPQ/PE validation + VNTR DUP filtering,70.45,18.45,HG002
 b0f5a37,REJECTED: Opposing-clip DEL + single-sided clip + multi-indel CIGAR (subsumed by DBG assembly; +0.78pp R / -2.30pp P on top of A+B),68.15,19.23,HG002
+ff99b0e,REJECTED: Repeat dosage and fragment sizing admitted extra false positives without recall gain,69.73,18.45,HG002
+b427d95,REJECTED: Regional discordant mate recruitment recovered one truth event at excessive precision cost,69.83,18.54,HG002
+32f6efe,REJECTED: Assembly shortcuts with looser early stop added a false positive at unchanged recall (high-depth gate inactive),70.21,18.45,HG002
+60c7fe4,EXPERIMENT ONLY: Scratch reuse and scoring shortcuts matched main accuracy and reduced chr20 interval CPU time from 38.4s to 28.0s,70.45,18.45,HG002
