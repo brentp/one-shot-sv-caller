@@ -36,3 +36,8 @@ e80a310,Somatic recall/precision fixes (COLO829 chr20 TO: 5/6 TP 855 FP),0.58,83
 e80a310,Somatic recall/precision fixes (HG002 30x BAM chr21+22: -0.23P 0.00R vs 42f2f5c; 0 faidx warnings),74.04,45.69,HG002
 d0ff9d6,Repeat-allele probability from junction LLR + signed margin; arbitration of overlapping repeat and recruited calls (HG002 30x BAM chr21+22: +2.14P +0.35R vs e80a310; chr19+20 78.28P 48.82R),76.18,46.04,HG002
 d0ff9d6,Repeat-allele probability from junction LLR + arbitration (COLO829 chr20 TN unchanged: 6/6 TP 1 FP),85.71,100.00,COLO829-TN
+7d0a360,Idea AD: asm5 scores and separate neighbouring alleles when splitting haplotypes into indels (partly agreement with the truth's alignment convention) + refitted probability with fragment lengths + observed insert sizes + 2.5 kb periods (HG002 30x BAM chr21+22: +3.03P +3.39R vs d0ff9d6; chr19+20 79.52P 50.73R),79.21,49.43,HG002
+7d0a360,Idea AD (COLO829 chr20 TN unchanged: 6/6 TP 1 FP; before the review fixes chr15 TN 7/7 TP 3 FP),85.71,100.00,COLO829-TN
+73a54f0,Idea AD before its review fixes (COLO829 chr20 TO: 5/6 TP 895 FP: 711 germline 184 not; e80a310 had 855 FP),0.56,83.33,COLO829-TO
+c86c811,Idea AB alone: repeat assembly with fetched mates mapped elsewhere; rejected: dev chr19+20 +2.0R but chr21+22 -0.91P +0.61R vs d0ff9d6; orphans and insertion-contig seeds add nothing; no likelihood change fixes repeat lengths,75.27,46.65,HG002
+7e952cc,Idea AB on top of 73a54f0; rejected: dev chr19+20 79.11P 53.76R but chr21+22 only -0.76P +0.35R vs 77.10/49.52,76.34,49.87,HG002

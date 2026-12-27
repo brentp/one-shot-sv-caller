@@ -27,6 +27,7 @@ On x86-64 the build needs a CPU with AVX2 (2013 or later); remove `.cargo/config
 | ossv `42f2f5c` (chr21+22, 30x BAM) | 74.27% | 45.69% | 56.58% |
 | ossv `e80a310` (chr21+22, 30x BAM) | 74.04% | 45.69% | 56.51% |
 | ossv `d0ff9d6` (chr21+22, 30x BAM) | 76.18% | 46.04% | 57.39% |
+| ossv `7d0a360` (chr21+22, 30x BAM) | 79.21% | 49.43% | 60.88% |
 
 Held-out chr18 at `df9331e`: 82.41% precision, 40.72% recall and 54.51% F1 (`06c5ce6`: 83.08%, 20.60%, 33.01%).
 Insertions of 250 bp or more in tandem repeats are the largest remaining class of missed calls.
