@@ -7,3 +7,4 @@ ff99b0e,REJECTED: Repeat dosage and fragment sizing admitted extra false positiv
 b427d95,REJECTED: Regional discordant mate recruitment recovered one truth event at excessive precision cost,69.83,18.54,HG002
 32f6efe,REJECTED: Assembly shortcuts with looser early stop added a false positive at unchanged recall (high-depth gate inactive),70.21,18.45,HG002
 60c7fe4,EXPERIMENT ONLY: Scratch reuse and scoring shortcuts matched main accuracy and reduced chr20 interval CPU time from 38.4s to 28.0s,70.45,18.45,HG002
+4026995,REJECTED: Sequence-resolved tandem duplications added a false positive without recall gain and risk losing the second breakend,70.21,18.45,HG002
