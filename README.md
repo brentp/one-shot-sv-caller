@@ -22,7 +22,7 @@ cargo build --release
 | Manta baseline (chr21+22) | 87.88% | 15.93% | 26.97% |
 | ossv `df9331e` (chr21+22) | 74.43% | 39.08% | 51.25% |
 
-Held-out chr18 was last scored at `06c5ce6`: 83.08% precision, 20.60% recall and 33.01% F1.
+Held-out chr18 at `df9331e`: 82.41% precision, 40.72% recall and 54.51% F1 (`06c5ce6`: 83.08%, 20.60%, 33.01%).
 Insertions of 250 bp or more in tandem repeats are the largest remaining class of missed calls.
 
 Whole-genome COLO829 tumor-normal and tumor-only scores are pending. Somatic accuracy remains unknown.
