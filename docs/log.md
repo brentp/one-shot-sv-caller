@@ -22,3 +22,4 @@ df9331e,Assemble diploid haplotype pairs over whole repeats and choose them with
 06c5ce6,Baseline for tumor-normal (49 of 68 events; 1899 FPs mostly assembled indels under 500 bp that the matched-normal check misses),2.52,72.06,COLO829-TN
 f835efb,REJECTED: Completeness of repeat alleles (crossing fragments + k-mer excess) separates truncated calls (AUC 0.76) but is redundant with fragment support; chr19+20 76.19/40.58 vs 76.22/40.53; gate not rerun,74.43,39.08,HG002
 f95f875,REJECTED: Read tail trimming and a softer foreign-fragment likelihood gained 0.5 points of recall on chr19+20 but lost precision and recall on the gate,72.33,38.38,HG002
+a686be0,Recruit reads for long insertions in up to 6 rounds and try sites with clips on one flank,74.29,41.60,HG002

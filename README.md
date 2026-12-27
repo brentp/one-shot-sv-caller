@@ -20,7 +20,7 @@ cargo build --release
 | Caller | Precision | Recall | F1 |
 |---|---:|---:|---:|
 | Manta baseline (chr21+22) | 87.88% | 15.93% | 26.97% |
-| ossv `df9331e` (chr21+22) | 74.43% | 39.08% | 51.25% |
+| ossv `a686be0` (chr21+22) | 74.29% | 41.60% | 53.33% |
 
 Held-out chr18 at `df9331e`: 82.41% precision, 40.72% recall and 54.51% F1 (`06c5ce6`: 83.08%, 20.60%, 33.01%).
 On a second HG002 library (chr21+22) the same build scores 75.20% precision, 44.04% recall and 55.55% F1.
