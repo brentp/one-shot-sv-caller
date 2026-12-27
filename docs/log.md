@@ -24,3 +24,4 @@ f835efb,REJECTED: Completeness of repeat alleles (crossing fragments + k-mer exc
 f95f875,REJECTED: Read tail trimming and a softer foreign-fragment likelihood gained 0.5 points of recall on chr19+20 but lost precision and recall on the gate,72.33,38.38,HG002
 a686be0,Recruit reads for long insertions in up to 6 rounds and try sites with clips on one flank,74.29,41.60,HG002
 06c5ce6,Baseline for tumor-only (55 of 68 events; 17396 FPs of which 14692 have support in the matched normal and 2704 do not),0.32,80.88,COLO829-TO
+3b27dab,REJECTED (below gate; +0.75 P and +0.70 R): Exact joins with incremental contig growth and sites opened by facing anchor clusters; its incremental growth halves insertion CPU and is offered to the run time work,75.04,42.30,HG002
