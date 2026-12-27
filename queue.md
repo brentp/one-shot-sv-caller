@@ -1,16 +1,15 @@
 # ossv Idea Queue
 
-Counter restarted at 0 after 06c5ce6 (round 2). Last gain: e80a310 (Idea AC: COLO829-TN chr20 85.71% P / 100.00% R; unseen chr15 70.00% P / 100.00% R). Failed ideas since: 0.
+Counter restarted at 0 after 06c5ce6 (round 2). Last gain: d0ff9d6 (Idea AA: HG002 chr21+22 76.18% P / 46.04% R). Failed ideas since: 0.
 
 Fast evaluation protocol (per user directive):
-- Germline (HG002): 30x BAM (`/media/brentp/external4tb/workspace/hg002-30x/input/HG002.novaseq.pcr-free.30x.dedup.grch38.bam`), `chr19+20` dev (75.57% P / 48.88% R at 42f2f5c), `chr21+22` gate (74.04% P / 45.69% R at e80a310).
+- Germline (HG002): 30x BAM (`/media/brentp/external4tb/workspace/hg002-30x/input/HG002.novaseq.pcr-free.30x.dedup.grch38.bam`), `chr19+20` dev (78.28% P / 48.82% R at d0ff9d6), `chr21+22` gate (76.18% P / 46.04% R at d0ff9d6).
 - Somatic (COLO829): single chromosome `chr20` (6 events: 4 DEL + 2 BND), TN (85.71% P / 100.00% R, 6 TP / 1 FP at e80a310) and TO (0.58% P / 83.33% R, 5 TP / 855 FP at e80a310); unseen generalization check `chr15` TN (70.00% P / 100.00% R, 7/7 TP, 3 FP).
 
 HG002 30x BAM chr19+20 error breakdown at 9a71e2d (251 FPs, 914 FNs):
 - FPs: 178 from repeat_asm (128 INS, 50 DEL; 107 have MARGIN < 5, 26 have MARGIN < 0); 38 from insertion_recruited; 30 duplicate/overlapping calls at already-called truth loci; 152 at true SV loci with wrong size/seq.
 - FNs: 666 INS (117 of 50-99bp, 183 of 100-249bp, 217 of 250-999bp, 149 of 1000+bp), 248 DEL (96 of 50-99bp, 83 of 100-249bp, 51 of 250-999bp, 18 of 1000+bp).
 
-- [~] (in progress: Idea AA) Repeat-allele probability calibration (junction confirmation + signed negative margin) and cross-caller / same-locus deduplication (repeat_asm vs insertion_recruited and overlapping repeat_asm alleles).
 - [~] (in progress: Idea AB) Repeat-assembly recall & sizing: crossing-fragment guidance inside repeat search + passing recruited insertion contigs as candidate proposals into repeat_asm.
 - [~] (in progress: Idea AD) Missed deletions recall (248 DEL FNs on chr19+20: 96 of 50-99bp, 83 of 100-249bp, 51 of 250-999bp, 18 of 1000+bp) — inspect why medium/large and repeat-flanked DELs are missed and fix the dominant class(es).
 - [ ] Repeat insertions whose middle has almost no reads (C-rich or purine-only): size them from fragment lengths in a separate caller that runs only when assembly finds nothing.

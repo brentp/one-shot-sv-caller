@@ -34,3 +34,5 @@ a686be0,Recruit reads for long insertions in up to 6 rounds and try sites with c
 e80a310,Somatic recall/precision fixes: cross-region pairs + TN repeat_asm with normal junction test + needs_pairs + imprecise SA support + faidx hygiene (COLO829 chr20 TN: 6/6 TP 1 FP; unseen chr15 TN: 7/7 TP 3 FP),85.71,100.00,COLO829-TN
 e80a310,Somatic recall/precision fixes (COLO829 chr20 TO: 5/6 TP 855 FP),0.58,83.33,COLO829-TO
 e80a310,Somatic recall/precision fixes (HG002 30x BAM chr21+22: -0.23P 0.00R vs 42f2f5c; 0 faidx warnings),74.04,45.69,HG002
+d0ff9d6,Repeat-allele probability from junction LLR + signed margin; arbitration of overlapping repeat and recruited calls (HG002 30x BAM chr21+22: +2.14P +0.35R vs e80a310; chr19+20 78.28P 48.82R),76.18,46.04,HG002
+d0ff9d6,Repeat-allele probability from junction LLR + arbitration (COLO829 chr20 TN unchanged: 6/6 TP 1 FP),85.71,100.00,COLO829-TN

@@ -8,3 +8,4 @@ a686be0,74.29,41.60,477s,684MB,Iterative recruitment for long insertions (4 thre
 9a71e2d,74.29,41.60,324s,380MB,Optimization round: 40% less CPU (2 threads; before: 596s and 501MB on the same machine load)
 42f2f5c,74.27,45.69,212s,657MB,Junction test + allele-aware normal check (HG002 30x BAM chr21+22; COLO829-TN chr20 P: 4.62->50.00%)
 e80a310,74.04,45.69,220s,660MB,Somatic fixes: cross-region pairs + TN repeat_asm + needs_pairs + SA support (COLO829-TN chr20: 85.71P/100R, chr15: 70P/100R)
+d0ff9d6,76.18,46.04,431s,509MB,Repeat-allele probability with junction evidence + overlap arbitration (HG002 30x BAM chr21+22; 2 threads on a loaded machine)
