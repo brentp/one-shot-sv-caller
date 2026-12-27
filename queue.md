@@ -10,7 +10,8 @@ HG002 30x BAM chr19+20 error breakdown at 9a71e2d (251 FPs, 914 FNs):
 - FPs: 178 from repeat_asm (128 INS, 50 DEL; 107 have MARGIN < 5, 26 have MARGIN < 0); 38 from insertion_recruited; 30 duplicate/overlapping calls at already-called truth loci; 152 at true SV loci with wrong size/seq.
 - FNs: 666 INS (117 of 50-99bp, 183 of 100-249bp, 217 of 250-999bp, 149 of 1000+bp), 248 DEL (96 of 50-99bp, 83 of 100-249bp, 51 of 250-999bp, 18 of 1000+bp).
 
-- [ ] Junction test with haplotype context: neighbouring alleles of one assembled haplotype are tested one by one against the reference, so no read supports either alone. Test the allele within its assembled haplotype.
+- [~] (in progress: Idea AE, with the end-to-end coverage check and Idea AB's mates below) Junction test with haplotype context: neighbouring alleles of one assembled haplotype are tested one by one against the reference, so no read supports either alone. Test the allele within its assembled haplotype.
+- [~] (in progress: Idea AF) Repeat likelihood with base qualities instead of one cost per mismatch, and the sample's flanking SNPs on the haplotypes so that reads separate by phase (wrong pairs often have one allele too long and the other too short).
 - [ ] Insertions of the wrong size at true loci are the largest group of FPs (82 of 213 on chr19+20). Idea AB: lengths differing by several units are within 1-5 log-likelihood units, likelihood tuning does not help; a third of the loci have a better pair that the search misses.
 - [ ] Repeat loci with mates mapped elsewhere (Idea AB, c86c811): +2.6 recall on chr19+20 on top of AD but not on chr21+22. New calls are only 61% right; needs an end-to-end coverage check of the inserted sequence. Revisit with the haplotype-context test.
 - [ ] Repeats over 4 kb: assemble sub-windows (26 missed DELs on chr19+20, in few loci). Homozygous DELs with 18-22 split reads dropped as HIGH_DEPTH (3 events).
