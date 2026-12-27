@@ -15,3 +15,4 @@ a44d2f8,REJECTED: Comparing short insertion alleles within one k-mer size gained
 43f157b,REJECTED: Anchored unmapped mate consensus and independent bridge validation left pooled scores unchanged,70.45,18.45,HG002
 dca0228,REJECTED: Fragment linkage resolved synthetic forks but restrictive junction seeding limited recovery and pooled scores were unchanged,70.45,18.45,HG002
 414df78,REJECTED: Comparing assemblies across k-mer sizes gained 0.26 points of recall but lost 3.35 points of precision,67.10,18.71,HG002
+c5c4d70,Recruit mates genome-wide and assemble dispersed and novel insertions from both flanks with donor-copy gap fill,72.21,23.32,HG002
