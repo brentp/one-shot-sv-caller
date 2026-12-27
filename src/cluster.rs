@@ -41,6 +41,10 @@ pub struct SvCandidate {
     pub pe_count: usize,
     pub cigar_count: usize,
     pub clip_count: usize,
+    pub asm_count: usize,
+    pub asm_ref_count: usize,
+    pub asm_validated: bool,
+    pub is_long_local_repeat_ins: bool,
     pub frags: Vec<u64>, // sorted deduplicated fragment qname hashes
     pub max_mapq: u8,
     pub mean_mapq: f32,
@@ -70,6 +74,10 @@ impl Default for SvCandidate {
             pe_count: 0,
             cigar_count: 0,
             clip_count: 0,
+            asm_count: 0,
+            asm_ref_count: 0,
+            asm_validated: false,
+            is_long_local_repeat_ins: false,
             frags: Vec::new(),
             max_mapq: 0,
             mean_mapq: 0.0,
@@ -93,7 +101,7 @@ impl SvCandidate {
     }
 
     pub fn exact_support(&self) -> usize {
-        self.sr_count + self.cigar_count + (self.clip_count / 2)
+        (self.sr_count + self.cigar_count + (self.clip_count / 2)).max(self.asm_count)
     }
 
     fn merge_frags(&mut self, other: &[u64]) {
@@ -539,21 +547,119 @@ pub fn call_contig_candidates(
         }
     }
 
+    // Integrate local DBG haplotype-assembled SVs (upgrading existing candidates with exact
+    // sequence-resolved alleles and haplotype-validated support, or adding new calls).
+    // Also upgrades redundant symbolic <DUP> calls when an assembled INS resolves the same tandem dup.
+    for asv in ev.assembled_svs {
+        let net = asv.alt_seq.len() as i64 - asv.ref_seq.len() as i64;
+        let svtype = if net > 0 { SvType::Ins } else { SvType::Del };
+        let pos2 = if net < 0 {
+            asv.pos + (-net) + 1
+        } else {
+            asv.pos + 1
+        };
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist = i64::MAX;
+        for (idx, existing) in cands.iter().enumerate() {
+            let shares_frag = asv
+                .alt_frags
+                .iter()
+                .any(|qh| existing.frags.binary_search(qh).is_ok());
+            // Do not merge distinct assembled alleles unless they share supporting fragments
+            if existing.asm_validated && !shares_frag {
+                continue;
+            }
+            let pos_dist = (existing.pos1 - asv.pos).abs();
+            let compatible_dup = svtype == SvType::Ins
+                && existing.svtype == SvType::Dup
+                && pos_dist <= 300
+                && (existing.svlen - net).abs() <= (net.abs().max(existing.svlen.abs()) / 2).max(50);
+            let max_pos_dist = if existing.imprecise || shares_frag { 200 } else { 50 };
+            let compatible_same = existing.svtype == svtype
+                && pos_dist <= max_pos_dist
+                && (existing.svlen - net).abs() <= (net.abs().max(existing.svlen.abs()) / 3).max(35);
+            if (compatible_same || compatible_dup) && pos_dist < best_dist {
+                best_dist = pos_dist;
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = best_idx {
+            let existing = &mut cands[idx];
+            let better_asm = !existing.asm_validated || asv.alt_frags.len() > existing.asm_count;
+            if better_asm {
+                existing.svtype = svtype;
+                existing.dir1 = Dir::Plus;
+                existing.dir2 = Dir::Minus;
+                existing.pos1 = asv.pos;
+                existing.pos2 = pos2;
+                existing.svlen = net;
+                existing.ref_seq = asv.ref_seq.clone();
+                existing.alt_seq = asv.alt_seq.clone();
+                existing.asm_count = asv.alt_frags.len();
+                existing.asm_ref_count = asv.ref_frags;
+                existing.asm_validated = true;
+                existing.is_long_local_repeat_ins = asv.is_long_local_repeat_ins;
+                existing.imprecise = false;
+            }
+            existing.merge_frags(&asv.alt_frags);
+            existing.max_mapq = existing.max_mapq.max(asv.max_mapq);
+            existing.mean_mapq = existing.mean_mapq.max(asv.mean_mapq);
+        } else {
+            cands.push(SvCandidate {
+                tid1: asv.tid,
+                pos1: asv.pos,
+                tid2: asv.tid,
+                pos2,
+                svtype,
+                svlen: net,
+                ref_seq: asv.ref_seq,
+                alt_seq: asv.alt_seq,
+                asm_count: asv.alt_frags.len(),
+                asm_ref_count: asv.ref_frags,
+                asm_validated: true,
+                is_long_local_repeat_ins: asv.is_long_local_repeat_ins,
+                frags: asv.alt_frags,
+                max_mapq: asv.max_mapq,
+                mean_mapq: asv.mean_mapq,
+                ..Default::default()
+            });
+        }
+    }
+
+    dedup_candidates(cands)
+}
+
+fn dedup_candidates(mut cands: Vec<SvCandidate>) -> Vec<SvCandidate> {
     cands.sort_by(|a, b| {
         b.total_support()
             .cmp(&a.total_support())
+            .then_with(|| b.asm_validated.cmp(&a.asm_validated))
             .then_with(|| a.imprecise.cmp(&b.imprecise))
     });
     let mut kept: Vec<SvCandidate> = Vec::with_capacity(cands.len());
     for c in cands {
         let dup = kept.iter().any(|k| {
-            k.tid1 == c.tid1
+            let len_compat = match c.svtype {
+                SvType::Del | SvType::Ins | SvType::Dup => {
+                    (k.svlen - c.svlen).abs() <= (k.svlen.abs().max(c.svlen.abs()) / 2).max(40)
+                }
+                SvType::Inv | SvType::Bnd => true,
+            };
+            let same_sv = k.tid1 == c.tid1
                 && k.tid2 == c.tid2
                 && k.svtype == c.svtype
                 && k.dir1 == c.dir1
                 && k.dir2 == c.dir2
                 && (k.pos1 - c.pos1).abs() <= 150
                 && (k.pos2 - c.pos2).abs() <= 150
+                && len_compat;
+            let dup_covered_by_ins = c.svtype == SvType::Dup
+                && k.svtype == SvType::Ins
+                && k.asm_validated
+                && k.tid1 == c.tid1
+                && (k.pos1 - c.pos1).abs() <= 300
+                && (k.svlen - c.svlen).abs() <= (k.svlen.abs().max(c.svlen.abs()) / 2).max(50);
+            same_sv || dup_covered_by_ins
         });
         if !dup {
             kept.push(c);
@@ -561,4 +667,39 @@ pub fn call_contig_candidates(
     }
     kept.sort_by_key(|c| (c.tid1, c.pos1, c.tid2, c.pos2));
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dedup_keeps_strong_and_distinct_length_alleles() {
+        let weak_short = SvCandidate {
+            tid1: 0, pos1: 1000, tid2: 0, pos2: 1001,
+            svtype: SvType::Ins, svlen: 40, asm_validated: true,
+            asm_count: 3, frags: vec![1, 2, 3], ..Default::default()
+        };
+        let strong_long = SvCandidate {
+            tid1: 0, pos1: 1100, tid2: 0, pos2: 1101,
+            svtype: SvType::Ins, svlen: 120, cigar_count: 12,
+            frags: (10..22).collect(), ..Default::default()
+        };
+        let kept = dedup_candidates(vec![weak_short, strong_long]);
+        assert_eq!(kept.len(), 2);
+
+        // Two distinct assembled alleles (60bp vs 300bp) at same position must both survive
+        let a60 = SvCandidate {
+            tid1: 0, pos1: 2000, tid2: 0, pos2: 2001,
+            svtype: SvType::Ins, svlen: 60, asm_validated: true,
+            asm_count: 8, frags: (1..9).collect(), ..Default::default()
+        };
+        let a300 = SvCandidate {
+            tid1: 0, pos1: 2000, tid2: 0, pos2: 2001,
+            svtype: SvType::Ins, svlen: 300, asm_validated: true,
+            asm_count: 7, frags: (20..27).collect(), ..Default::default()
+        };
+        let kept2 = dedup_candidates(vec![a60, a300]);
+        assert_eq!(kept2.len(), 2);
+    }
 }

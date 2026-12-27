@@ -16,3 +16,12 @@ Ideas incorporated into `ossv` from published structural variant calling literat
 
 - **INSurVeyor** — Rajaby, R., & Sung, W.-K. (2023). *INSurVeyor: improving insertion discovery from short-read sequencing data.* Nature Communications, 14, 3243.
   `ossv` adopts INSurVeyor's insight that short-read insertion calling benefits greatly from combining opposing soft-clip consensus overlap assembly with unmapped/discordant mate recruitment to reconstruct complete alternative insertion sequences. Resolving the inserted sequence directly is essential for accurate sequence-level insertion evaluation and genotyping.
+
+- **GATK HaplotypeCaller** — Poplin, R., Ruano-Rubio, V., DePristo, M. A., Fennell, T. J., Carneiro, M. O., Van der Auwera, G. A., Kling, D. E., Gauthier, L. D., Levy-Moonshine, A., Roazen, D., Shakir, K., Thibault, J., Chandran, S., Whelan, C., Lek, M., Gabriel, S., Daly, M. J., Neale, B., MacArthur, D. G., & Banks, E. (2018). *Scaling accurate genetic variant discovery to tens of thousands of samples.* bioRxiv, 201178.
+  `ossv`'s local de Bruijn graph assembler adopts HaplotypeCaller's adaptive multi-kmer strategy (selecting larger k-mers when reference windows contain repeated k-mers and falling back when needed) and validates candidate haplotypes by scoring gathered local reads against reference, non-SV null, and alternative haplotypes. Comparing reads against assembled haplotypes separates genuine structural variants from assembly artifacts and phased small indels.
+
+- **minimap2** — Li, H. (2018). *Minimap2: pairwise alignment for nucleotide sequences.* Bioinformatics, 34(18), 3094–3100.
+  `ossv` uses minimap2's two-piece convex affine-gap scoring model when aligning locally assembled contigs back to the reference window. Combining a steep short-gap penalty with a shallow long-gap penalty keeps 30–1000 bp structural indels consolidated into single clean events rather than fracturing across random internal matches.
+
+- **vt normalize** — Tan, A., Abecasis, G. R., & Kang, H. M. (2015). *Unified representation of genetic variants.* Bioinformatics, 31(13), 2202–2204.
+  `ossv` left-normalizes locally assembled insertion and deletion alleles against the reference window to produce minimal, parsimonious, canonical VCF representations.

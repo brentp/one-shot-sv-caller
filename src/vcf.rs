@@ -34,6 +34,7 @@ const VCF_HEADER_BODY: &str = "\
 ##INFO=<ID=PE,Number=1,Type=Integer,Description=\"Discordant read-pair fragment support\">
 ##INFO=<ID=CIG,Number=1,Type=Integer,Description=\"Intra-read CIGAR indel fragment support\">
 ##INFO=<ID=CLIP,Number=1,Type=Integer,Description=\"Opposing soft-clip read support\">
+##INFO=<ID=ASM,Number=1,Type=Integer,Description=\"Local DBG assembly haplotype-validated fragment support\">
 ##INFO=<ID=VAF,Number=1,Type=Float,Description=\"Estimated variant allele fraction\">
 ##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Imprecise structural variation\">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
@@ -74,8 +75,8 @@ pub fn write_vcf(
         let qual = (alt_supp * 15).min(999);
         let imp = if c.imprecise { ";IMPRECISE" } else { "" };
         let base_info = format!(
-            "SR={};PE={};CIG={};CLIP={};VAF={:.3}{}",
-            c.sr_count, c.pe_count, c.cigar_count, c.clip_count, c.vaf, imp
+            "SR={};PE={};CIG={};CLIP={};ASM={};VAF={:.3}{}",
+            c.sr_count, c.pe_count, c.cigar_count, c.clip_count, c.asm_count, c.vaf, imp
         );
         let fmt = format!("{}:{},{}:{}", c.gt, c.ref_reads, alt_supp, c.local_dp.max(alt_supp));
 
@@ -83,7 +84,6 @@ pub fn write_vcf(
             SvType::Del => {
                 let pos1_1b = c.pos1 + 1;
                 let del_len = c.svlen.abs();
-                let end_1b = pos1_1b + del_len;
                 let (ref_s, alt_s) = if !c.ref_seq.is_empty() && !c.alt_seq.is_empty() {
                     (
                         String::from_utf8_lossy(&c.ref_seq).into_owned(),
@@ -99,6 +99,11 @@ pub fn write_vcf(
                     }
                 } else {
                     (fetch_base(fasta, c1, c.pos1).to_string(), "<DEL>".to_string())
+                };
+                let end_1b = if ref_s.len() > 1 {
+                    pos1_1b + ref_s.len() as i64 - 1
+                } else {
+                    pos1_1b + del_len
                 };
                 let line = format!(
                     "{}\t{}\tossv_DEL_{}\t{}\t{}\t{}\tPASS\tSVTYPE=DEL;SVLEN={};END={};{}\tGT:AD:DP\t{}",

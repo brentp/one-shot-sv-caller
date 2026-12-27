@@ -3,6 +3,7 @@ mod cluster;
 mod evidence;
 mod filter;
 mod hts;
+mod local_asm;
 mod stats;
 mod vcf;
 
@@ -221,8 +222,10 @@ fn main() {
                         &cfg.bam,
                         &cfg.ref_fa,
                         tid,
+                        chrom,
                         beg,
                         end,
+                        &fasta,
                         &profile,
                         &name_to_tid,
                         &valid_tids,

@@ -1,10 +1,11 @@
 use crate::hts::{
-    revcomp, BamReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FPAIRED, BAM_FQCFAIL,
-    BAM_FREAD1, BAM_FREVERSE, BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP, CIGAR_D, CIGAR_EQ,
-    CIGAR_H, CIGAR_I, CIGAR_M, CIGAR_N, CIGAR_S, CIGAR_X,
+    revcomp, BamReader, FastaReader, BAM_FDUP, BAM_FMREVERSE, BAM_FMUNMAP, BAM_FPAIRED,
+    BAM_FQCFAIL, BAM_FREAD1, BAM_FREVERSE, BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP,
+    CIGAR_D, CIGAR_EQ, CIGAR_H, CIGAR_I, CIGAR_M, CIGAR_N, CIGAR_S, CIGAR_X,
 };
+use crate::local_asm::{assemble_active_locus, ActiveLocus, AssembledSv, LocalRead};
 use crate::stats::SampleProfile;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Dir {
@@ -66,6 +67,7 @@ pub struct ChunkEvidence {
     pub clips: Vec<ClipEv>,
     pub intra_pairs: Vec<DiscPair>,
     pub inter_pairs: Vec<DiscPair>,
+    pub assembled_svs: Vec<AssembledSv>,
 }
 
 #[derive(Debug, Clone)]
@@ -263,35 +265,186 @@ fn junction_from_segments(
     })
 }
 
+fn push_active_signal(
+    loci: &mut VecDeque<ActiveLocus>,
+    pos: i64,
+    mapq: u8,
+    qhash: u64,
+    is_right_clip: bool,
+    is_left_clip: bool,
+) {
+    if let Some(last) = loci.back_mut() {
+        let gap = pos - last.end;
+        let span = pos.max(last.end) - pos.min(last.start);
+        // Group nearby abnormal signals within 250bp, or bridge right-clips to left-clips up to 850bp for DELs
+        let merge = (gap <= 250 && span <= 1000)
+            || (last.has_right_clip && is_left_clip && gap <= 850 && span <= 1000);
+        if merge {
+            last.add_signal(pos, mapq, qhash, is_right_clip, is_left_clip);
+            return;
+        }
+    }
+    loci.push_back(ActiveLocus::new(pos, mapq, qhash, is_right_clip, is_left_clip));
+}
+
+fn flush_ready_loci(
+    loci: &mut VecDeque<ActiveLocus>,
+    read_buf: &VecDeque<LocalRead>,
+    current_pos: i64,
+    flush_all: bool,
+    tid: i32,
+    chrom: &str,
+    fasta: &FastaReader,
+    profile: &SampleProfile,
+    out: &mut Vec<AssembledSv>,
+) {
+    let mut gathered: Vec<&LocalRead> = Vec::new();
+    while let Some(front) = loci.front() {
+        if !flush_all && current_pos <= front.end + 900 {
+            break;
+        }
+        let loc = loci.pop_front().unwrap();
+        if !loc.is_active(profile) {
+            continue;
+        }
+        let gather_s = (loc.start - 350).max(0);
+        let gather_e = loc.end + 350;
+        gathered.clear();
+        for r in read_buf {
+            if r.pos > gather_e {
+                break;
+            }
+            if r.is_unmapped() {
+                if r.pos >= gather_s && r.pos <= gather_e {
+                    gathered.push(r);
+                }
+            } else if r.ref_end >= gather_s {
+                gathered.push(r);
+            }
+        }
+        if gathered.len() >= 6 {
+            let mut svs =
+                assemble_active_locus(tid, chrom, loc.start, loc.end, &gathered, fasta, profile);
+            out.append(&mut svs);
+        }
+    }
+}
+
 pub fn extract_chunk_evidence(
     bam_path: &str,
     ref_path: &str,
     tid: i32,
+    chrom: &str,
     beg: i64,
     end: i64,
+    fasta: &FastaReader,
     profile: &SampleProfile,
     name_to_tid: &HashMap<String, i32>,
     valid_tids: &[bool],
 ) -> Result<ChunkEvidence, String> {
     let mut reader = BamReader::open(bam_path, ref_path, 1)?;
-    reader.seek_coords(tid, beg, end)?;
+    let seek_beg = (beg - 500).max(0);
+    let seek_end = end + 500;
+    reader.seek_coords(tid, seek_beg, seek_end)?;
 
     let mut ev = ChunkEvidence::default();
     let mut seq_buf: Vec<u8> = Vec::with_capacity(256);
     let mut cigar_ops: Vec<(u8, i64)> = Vec::with_capacity(16);
-    let skip_flags = BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP | BAM_FSUPPLEMENTARY;
+    let mut read_buf: VecDeque<LocalRead> = VecDeque::with_capacity(512);
+    let mut free_seqs: Vec<Vec<u8>> = Vec::with_capacity(64);
+    let mut pending_loci: VecDeque<ActiveLocus> = VecDeque::with_capacity(32);
+
+    let non_primary_flags = BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP | BAM_FSUPPLEMENTARY;
     let min_indel = 25i64;
     let min_clip = 12usize;
+    let max_buf_reads = ((profile.max_local_depth() * 2600.0 / profile.read_len.max(70) as f64)
+        as usize)
+        .clamp(600, 4000);
 
     while reader.next_record()? {
         let flag = reader.flag();
-        if (flag & skip_flags) != 0 {
+        if (flag & non_primary_flags) != 0 {
             continue;
         }
         let pos = reader.pos();
-        if pos < beg || pos >= end {
+        if pos < seek_beg || pos >= seek_end {
             continue;
         }
+
+        // Flush ready active loci and evict reads older than 2400bp behind current_pos
+        if !pending_loci.is_empty() && pos > pending_loci.front().unwrap().end + 900 {
+            flush_ready_loci(
+                &mut pending_loci,
+                &read_buf,
+                pos,
+                false,
+                tid,
+                chrom,
+                fasta,
+                profile,
+                &mut ev.assembled_svs,
+            );
+        }
+        let evict_before = pos - 2400;
+        while let Some(front) = read_buf.front() {
+            if front.pos < evict_before {
+                let old = read_buf.pop_front().unwrap();
+                if free_seqs.len() < 512 {
+                    free_seqs.push(old.seq);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let is_unmapped = (flag & BAM_FUNMAP) != 0;
+        if is_unmapped {
+            // Keep unmapped mates placed at their mapped mate's coordinate for local DBG assembly!
+            if (flag & BAM_FPAIRED) != 0
+                && (flag & BAM_FMUNMAP) == 0
+                && read_buf.len() < max_buf_reads
+            {
+                let qlen = reader.qlen();
+                if qlen >= 35 {
+                    let mut seq = free_seqs.pop().unwrap_or_else(|| Vec::with_capacity(qlen));
+                    reader.seq_into(&mut seq);
+                    let qual = reader.qual();
+                    // In FR pairs, the unmapped mate comes from the opposite strand of its mapped mate.
+                    // BWA-MEM copies the mate's BAM_FREVERSE flag onto the unmapped read (so both flags
+                    // match), whereas other aligners leave BAM_FREVERSE=0; reverse-complement whenever
+                    // the stored orientation matches the mapped mate's strand.
+                    if ((flag & BAM_FREVERSE) != 0) == ((flag & BAM_FMREVERSE) != 0) {
+                        let mut rc = revcomp(&seq);
+                        if qual.len() == rc.len() {
+                            for (i, b) in rc.iter_mut().enumerate() {
+                                if qual[qual.len() - 1 - i] < 10 {
+                                    *b = b'N';
+                                }
+                            }
+                        }
+                        seq = rc;
+                    } else if qual.len() == seq.len() {
+                        for (b, &q) in seq.iter_mut().zip(qual.iter()) {
+                            if q < 10 {
+                                *b = b'N';
+                            }
+                        }
+                    }
+                    let qh = reader.qname_hash();
+                    read_buf.push_back(LocalRead {
+                        pos,
+                        ref_end: pos + 1,
+                        isize: 0,
+                        mapq: 0,
+                        flag,
+                        qhash: qh,
+                        seq,
+                    });
+                }
+            }
+            continue;
+        }
+
         let mapq = reader.mapq();
         let is_rev = (flag & BAM_FREVERSE) != 0;
         let cigar = reader.cigar();
@@ -306,7 +459,9 @@ pub fn extract_chunk_evidence(
         let mut ref_len = 0i64;
         let mut left_clip = 0usize;
         let mut right_clip = 0usize;
+        let mut active_indel_pos: Option<i64> = None;
         let n_cigar = cigar.len();
+        let in_chunk = pos >= beg && pos < end;
 
         for (idx, &c) in cigar.iter().enumerate() {
             let op = c & 0xF;
@@ -318,7 +473,10 @@ pub fn extract_chunk_evidence(
                     ref_len += len;
                 }
                 CIGAR_D => {
-                    if len >= min_indel && mapq >= 10 {
+                    if in_chunk && len >= 15 && mapq >= 5 && active_indel_pos.is_none() {
+                        active_indel_pos = Some((rpos - 1).max(0));
+                    }
+                    if in_chunk && len >= min_indel && mapq >= 10 {
                         let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
                         ev.indels.push(IndelEv {
                             tid,
@@ -334,7 +492,10 @@ pub fn extract_chunk_evidence(
                     ref_len += len;
                 }
                 CIGAR_I => {
-                    if len >= min_indel && mapq >= 10 {
+                    if in_chunk && len >= 15 && mapq >= 5 && active_indel_pos.is_none() {
+                        active_indel_pos = Some((rpos - 1).max(0));
+                    }
+                    if in_chunk && len >= min_indel && mapq >= 10 {
                         if !seq_loaded {
                             reader.seq_into(&mut seq_buf);
                             seq_loaded = true;
@@ -369,6 +530,75 @@ pub fn extract_chunk_evidence(
                 }
                 CIGAR_H => {}
                 _ => {}
+            }
+        }
+
+        // Buffer mapped primary read for local DBG assembly (reusing Vec allocations)
+        if read_buf.len() < max_buf_reads {
+            let qlen = reader.qlen();
+            if qlen >= 35 {
+                let mut seq = free_seqs.pop().unwrap_or_else(|| Vec::with_capacity(qlen));
+                if seq_loaded {
+                    seq.clear();
+                    seq.extend_from_slice(&seq_buf);
+                } else {
+                    reader.seq_into(&mut seq);
+                }
+                let qual = reader.qual();
+                if qual.len() == seq.len() {
+                    for (b, &q) in seq.iter_mut().zip(qual.iter()) {
+                        if q < 10 {
+                            *b = b'N';
+                        }
+                    }
+                }
+                let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                let isz = reader.isize().clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                read_buf.push_back(LocalRead {
+                    pos,
+                    ref_end: pos + ref_len,
+                    isize: isz,
+                    mapq,
+                    flag,
+                    qhash: qh,
+                    seq,
+                });
+            }
+        }
+
+        if !in_chunk {
+            continue;
+        }
+
+        // Track active assembly signals (soft-clips >= 10bp, CIGAR indels >= 15bp, unmapped mates)
+        if let Some(ipos) = active_indel_pos {
+            let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+            push_active_signal(&mut pending_loci, ipos, mapq, qh, false, false);
+        }
+        if (flag & BAM_FPAIRED) != 0 && (flag & BAM_FMUNMAP) != 0 && mapq >= 15 {
+            let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+            let sig_pos = if is_rev { pos } else { pos + ref_len };
+            push_active_signal(&mut pending_loci, sig_pos, mapq, qh, !is_rev, is_rev);
+        }
+        if left_clip >= 10 || right_clip >= 10 {
+            let qual = reader.qual();
+            let mate_ok = (flag & BAM_FPAIRED) != 0 && (flag & BAM_FMUNMAP) == 0;
+            if mapq >= 15 || (mate_ok && (mapq >= 1 || left_clip >= 15 || right_clip >= 15)) {
+                if left_clip >= 10 && left_clip <= qual.len() {
+                    let qsum: usize = qual[..left_clip].iter().map(|&q| q as usize).sum();
+                    if qsum / left_clip >= 15 {
+                        let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                        push_active_signal(&mut pending_loci, pos, mapq, qh, false, true);
+                    }
+                }
+                if right_clip >= 10 && right_clip <= qual.len() {
+                    let start_q = qual.len() - right_clip;
+                    let qsum: usize = qual[start_q..].iter().map(|&q| q as usize).sum();
+                    if qsum / right_clip >= 15 {
+                        let qh = *qhash_cache.get_or_insert_with(|| reader.qname_hash());
+                        push_active_signal(&mut pending_loci, pos + ref_len, mapq, qh, true, false);
+                    }
+                }
             }
         }
 
@@ -561,6 +791,21 @@ pub fn extract_chunk_evidence(
                 });
             }
         }
+    }
+
+    // Flush remaining active loci at end of chunk
+    if !pending_loci.is_empty() {
+        flush_ready_loci(
+            &mut pending_loci,
+            &read_buf,
+            end + 2000,
+            true,
+            tid,
+            chrom,
+            fasta,
+            profile,
+            &mut ev.assembled_svs,
+        );
     }
 
     Ok(ev)

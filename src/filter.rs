@@ -328,6 +328,29 @@ pub fn filter_and_genotype(
             continue;
         }
 
+        // Uncorroborated assembly-only calls (no SR/PE/CIGAR/CLIP evidence) require higher
+        // depth-scaled fragment support and anchor MAPQ to suppress repeat/chimeric artifacts.
+        let asm_only = c.asm_validated
+            && c.sr_count == 0
+            && c.pe_count == 0
+            && c.cigar_count == 0
+            && c.clip_count == 0;
+        let min_asm_only = ((profile.mean_depth * 0.18).round() as usize).clamp(4, 14);
+        if asm_only {
+            if c.asm_count < min_asm_only {
+                c.filter = "LOW_ASM_SUPPORT";
+                continue;
+            }
+            if c.max_mapq < 30 || c.mean_mapq < 25.0 {
+                c.filter = "LOW_ASM_MAPQ";
+                continue;
+            }
+            if c.is_long_local_repeat_ins {
+                c.filter = "UNRESOLVED_REPEAT_INS";
+                continue;
+            }
+        }
+
         if matches!(c.svtype, SvType::Bnd | SvType::Inv) {
             if c.max_mapq < 30 || (c.sr_count == 0 && c.pe_count < min_pe_only + 2) {
                 c.filter = "LOW_QUAL_REARR";
@@ -341,14 +364,25 @@ pub fn filter_and_genotype(
 
         let (dp, ref_span) = count_local_ref_and_dp(&mut reader, c.tid1, c.pos1, profile)?;
         c.local_dp = dp;
-        c.ref_reads = ref_span;
+        let effective_ref = if c.asm_validated {
+            c.asm_ref_count
+        } else {
+            ref_span
+        };
+        c.ref_reads = effective_ref;
         if dp > max_dp {
             c.filter = "HIGH_DEPTH";
             continue;
         }
 
         let alt = c.total_support();
-        let denom = (alt + ref_span).max(1) as f32;
+        // For assembled calls, floor the VAF denominator by 3/4 of local_dp so tied repeat reads
+        // that score equally on REF and ALT cannot artificially inflate VAF.
+        let denom = if c.asm_validated {
+            (alt + effective_ref).max(dp * 3 / 4).max(1) as f32
+        } else {
+            (alt + effective_ref).max(1) as f32
+        };
         c.vaf = alt as f32 / denom;
         let min_vaf = if is_somatic { 0.06 } else { 0.12 };
         if c.vaf < min_vaf {
@@ -356,7 +390,7 @@ pub fn filter_and_genotype(
             continue;
         }
 
-        c.gt = if c.vaf >= 0.78 && ref_span <= 2 {
+        c.gt = if c.vaf >= 0.78 && effective_ref <= 2 {
             "1/1"
         } else {
             "0/1"
