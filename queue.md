@@ -1,24 +1,27 @@
 # ossv Idea Queue
 
-Counter restarted at 0 after 06c5ce6 (round 2). Last gain: 7d0a360 (Idea AD: HG002 chr21+22 79.21% P / 49.43% R). Failed ideas since: 1 (AB).
+Counter restarted at 0 after 06c5ce6 (round 2). Last gain: 2c17a2a (Ideas AE+AB+AF: HG002 chr21+22 80.06% P / 52.22% R). Failed ideas since: 0.
 
 Fast evaluation protocol (per user directive):
-- Germline (HG002): 30x BAM (`/media/brentp/external4tb/workspace/hg002-30x/input/HG002.novaseq.pcr-free.30x.dedup.grch38.bam`), `chr19+20` dev (79.52% P / 50.73% R at 7d0a360), `chr21+22` gate (79.21% P / 49.43% R at 7d0a360).
-- Somatic (COLO829): single chromosome `chr20` (6 events: 4 DEL + 2 BND), TN (85.71% P / 100.00% R, 6 TP / 1 FP at e80a310) and TO (0.58% P / 83.33% R, 5 TP / 855 FP at e80a310); unseen generalization check `chr15` TN (70.00% P / 100.00% R, 7/7 TP, 3 FP).
+- Germline (HG002): 30x BAM (`/media/brentp/external4tb/workspace/hg002-30x/input/HG002.novaseq.pcr-free.30x.dedup.grch38.bam`), `chr19+20` dev (81.21% P / 54.15% R at 2c17a2a), `chr21+22` gate (80.06% P / 52.22% R at 2c17a2a).
+- Somatic (COLO829): single chromosome `chr20` (6 events: 4 DEL + 2 BND), TN (85.71% P / 100.00% R, 6 TP / 1 FP at e80a310) and TO (0.63% P / 83.33% R, 5 TP / 786 FP at 2c17a2a); unseen generalization check `chr15` TN (70.00% P / 100.00% R, 7/7 TP, 3 FP).
 
 HG002 30x BAM chr19+20 error breakdown at 9a71e2d (251 FPs, 914 FNs):
 - FPs: 178 from repeat_asm (128 INS, 50 DEL; 107 have MARGIN < 5, 26 have MARGIN < 0); 38 from insertion_recruited; 30 duplicate/overlapping calls at already-called truth loci; 152 at true SV loci with wrong size/seq.
 - FNs: 666 INS (117 of 50-99bp, 183 of 100-249bp, 217 of 250-999bp, 149 of 1000+bp), 248 DEL (96 of 50-99bp, 83 of 100-249bp, 51 of 250-999bp, 18 of 1000+bp).
 
-- [~] (in progress: Idea AE, with the end-to-end coverage check and Idea AB's mates below) Junction test with haplotype context: neighbouring alleles of one assembled haplotype are tested one by one against the reference, so no read supports either alone. Test the allele within its assembled haplotype.
-- [~] (in progress: Idea AF) Repeat likelihood with base qualities instead of one cost per mismatch, and the sample's flanking SNPs on the haplotypes so that reads separate by phase (wrong pairs often have one allele too long and the other too short).
+- [~] (in progress: Idea AG) Bridge small gaps in repeat insertions: about 70 missed or partly found loci on chr19+20 lack <=100 k-mers although reads overlap by 20-28 bp. Join reads by overlap.
+- [~] (in progress: Idea AG) Repeat insertions lacking reads: 267 of 424 loci where the truth pair is much likelier need an insertion whose 31-mers are not all in the local reads. Multi-round recruitment (mates of recruited reads, reads elsewhere sharing contig ends) for repeat loci, as src/insertion.rs does.
+- [~] (in progress: Idea AH) Run time at 110x: chr20 TN CPU grew since the threaded search. Measure side by side with 7d0a360 and reduce.
 - [ ] Insertions of the wrong size at true loci are the largest group of FPs (82 of 213 on chr19+20). Idea AB: lengths differing by several units are within 1-5 log-likelihood units, likelihood tuning does not help; a third of the loci have a better pair that the search misses.
-- [ ] Repeat loci with mates mapped elsewhere (Idea AB, c86c811): +2.6 recall on chr19+20 on top of AD but not on chr21+22. New calls are only 61% right; needs an end-to-end coverage check of the inserted sequence. Revisit with the haplotype-context test.
 - [ ] Repeats over 4 kb: assemble sub-windows (26 missed DELs on chr19+20, in few loci). Homozygous DELs with 18-22 split reads dropped as HIGH_DEPTH (3 events).
 - [ ] Repeat insertions whose middle has almost no reads (C-rich or purine-only): size them from fragment lengths in a separate caller that runs only when assembly finds nothing.
 - [ ] Robustness: a 1% change of estimated depth or insert size moves chr21+22 recall by 1.1 points. Find which step of the repeat search flips, and make it stable.
 - [ ] Test finished insertion contigs for collapsed repeats by read depth on the contig.
 - [ ] Review finding: low-VAF somatic calls (~0.10 VAF) can be marked GERMLINE by a single stray normal fragment under the 10:1 prior in src/junction.rs.
+
+Lesson from Ideas AE/AF: per-allele summaries are exhausted (AUC 0.90 also with gradient boosting); support for neighbouring alleles on one haplotype is
+not the problem; flank SNP phasing gives nothing. Precision on chr21+22 is 1-2 points below chr19+20 at the same model, so aim for dev precision of 81+.
 
 Lesson from Idea AD (245 missed DELs on chr19+20): right size but probability below the threshold 64, search misses the likelier truth pair 56, likelihood
 prefers another pair 42, repeat too long 26, no active locus 18. A wider search with more reference deletions costs 2-3x CPU without gain.

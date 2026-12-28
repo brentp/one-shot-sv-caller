@@ -41,3 +41,9 @@ d0ff9d6,Repeat-allele probability from junction LLR + arbitration (COLO829 chr20
 73a54f0,Idea AD before its review fixes (COLO829 chr20 TO: 5/6 TP 895 FP: 711 germline 184 not; e80a310 had 855 FP),0.56,83.33,COLO829-TO
 c86c811,Idea AB alone: repeat assembly with fetched mates mapped elsewhere; rejected: dev chr19+20 +2.0R but chr21+22 -0.91P +0.61R vs d0ff9d6; orphans and insertion-contig seeds add nothing; no likelihood change fixes repeat lengths,75.27,46.65,HG002
 7e952cc,Idea AB on top of 73a54f0; rejected: dev chr19+20 79.11P 53.76R but chr21+22 only -0.76P +0.35R vs 77.10/49.52,76.34,49.87,HG002
+d445da6,Idea AE alone: repeat alleles judged from model counts and depth along the allele instead of a BAM re-read; misses gate (-0.80P +0.87R vs 7d0a360); testing alleles within their haplotype changes only 6 of 199 low-probability alleles,78.41,50.30,HG002
+96a35de,Idea AE + AB (mates mapped elsewhere); misses gate (-0.80P +1.57R vs 7d0a360),78.41,51.00,HG002
+fd7b696,Idea AF alone: base-quality-aware mismatches + threaded haplotypes + cost per allele; misses gate (-1.35P +1.57R vs 7d0a360; with the old intercept +3.24P -0.69R); phasing flank SNPs gives nothing,77.86,51.00,HG002
+2c17a2a,Ideas AE+AB+AF combined (HG002 30x BAM chr21+22: +0.85P +2.79R vs 7d0a360). Intercept -5.09 chosen from three gate runs: -4.89 77.87/53.61; -5.29 81.17/51.17,80.06,52.22,HG002
+2c17a2a,Ideas AE+AB+AF combined (COLO829 chr20 TN unchanged: 6/6 TP 1 FP),85.71,100.00,COLO829-TN
+2c17a2a,Ideas AE+AB+AF combined (COLO829 chr20 TO: 5/6 TP 786 FP: 607 germline 179 not; before 895 FP),0.63,83.33,COLO829-TO
