@@ -44,11 +44,15 @@ pub struct LocalRead {
     pub pos: i64,
     pub ref_end: i64,
     pub isize: i32,
+    pub mtid: i32,
+    pub mpos: i64,
     pub mapq: u8,
     pub flag: u16,
     pub qhash: u64,
     /// Forward-strand sequence with low-quality bases masked to b'N'.
     pub seq: Vec<u8>,
+    /// Base qualities in the order of `seq`.
+    pub qual: Vec<u8>,
 }
 
 impl LocalRead {
@@ -1856,9 +1860,12 @@ mod tests {
                     pos,
                     ref_end: pos + read_len as i64,
                     isize: 400,
+                    mtid: -1,
+                    mpos: -1,
                     mapq: if is_unmap { 60 } else { 60 },
                     flag: if i % 2 == 0 { 0 } else { BAM_FREVERSE },
                     qhash: qh,
+                    qual: vec![37; seq.len()],
                     seq,
                 });
                 qh += 1;

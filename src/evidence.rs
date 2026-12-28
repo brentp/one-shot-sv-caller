@@ -5,7 +5,9 @@ use crate::hts::{
 };
 use crate::insertion::Anchor;
 use crate::local_asm::{assemble_locus_with_ref, ActiveLocus, AssembledSv, LocalRead, ASM_FLANK};
-use crate::repeat_asm::{call_repeat_locus, repeat_interval, RepeatLocus, MAX_CORE, MAX_PERIOD};
+use crate::repeat_asm::{
+    call_repeat_locus, repeat_interval, wanted_mates, DeferredRepeat, RepeatLocus, MAX_CORE, MAX_PERIOD,
+};
 use crate::stats::SampleProfile;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -78,6 +80,8 @@ pub struct ChunkEvidence {
     pub intra_pairs: Vec<DiscPair>,
     pub inter_pairs: Vec<DiscPair>,
     pub assembled_svs: Vec<AssembledSv>,
+    /// Repeat loci that wait for mates mapped elsewhere.
+    pub deferred_repeats: Vec<DeferredRepeat>,
     pub anchors: Vec<Anchor>,
     /// Clip positions `(pos, is_right)` of supplementary records, whose sequence is not available.
     pub supp_clips: Vec<(i64, bool)>,
@@ -353,6 +357,7 @@ impl ChunkEvidence {
         self.intra_pairs.append(&mut next.intra_pairs);
         self.inter_pairs.append(&mut next.inter_pairs);
         self.assembled_svs.append(&mut next.assembled_svs);
+        self.deferred_repeats.append(&mut next.deferred_repeats);
         self.anchors.append(&mut next.anchors);
         self.supp_clips.append(&mut next.supp_clips);
         self.read_starts.append(&mut next.read_starts);
@@ -405,12 +410,14 @@ pub fn local_read(reader: &BamReader, mut seq: Vec<u8>) -> Option<LocalRead> {
     }
     reader.seq_into(&mut seq);
     mask_low_quality(&mut seq, reader.qual());
+    let mut qual = reader.qual().to_vec();
     // In FR pairs, the unmapped mate comes from the opposite strand of its mapped mate.
     // BWA-MEM copies the mate's BAM_FREVERSE flag onto the unmapped read (so both flags match),
     // whereas other aligners leave BAM_FREVERSE=0; reverse-complement whenever the stored
     // orientation matches the mapped mate's strand.
     if unmapped && ((flag & BAM_FREVERSE) != 0) == ((flag & BAM_FMREVERSE) != 0) {
         seq = revcomp(&seq);
+        qual.reverse();
     }
     let ref_len = ref_length(reader.cigar());
     let pos = reader.pos();
@@ -418,10 +425,13 @@ pub fn local_read(reader: &BamReader, mut seq: Vec<u8>) -> Option<LocalRead> {
         pos,
         ref_end: pos + if unmapped { 1 } else { ref_len },
         isize: if unmapped { 0 } else { reader.isize().clamp(i32::MIN as i64, i32::MAX as i64) as i32 },
+        mtid: if unmapped { -1 } else { reader.mtid() },
+        mpos: if unmapped { -1 } else { reader.mpos() },
         mapq: if unmapped { 0 } else { reader.mapq() },
         flag,
         qhash: reader.qname_hash(),
         seq,
+        qual,
     })
 }
 
@@ -458,6 +468,7 @@ fn flush_ready_loci(
     fasta: &FastaReader,
     profile: &SampleProfile,
     out: &mut Vec<AssembledSv>,
+    deferred: &mut Vec<DeferredRepeat>,
     repeats: &mut Vec<(i64, i64)>,
 ) {
     let flank = profile.repeat_flank();
@@ -497,7 +508,8 @@ fn flush_ready_loci(
             }
             let ref_win = &big[ws..we];
             let win_start = big_s + ws as i64;
-            let reads = gather(win_start, big_s + we as i64);
+            let win_end = big_s + we as i64;
+            let reads = gather(win_start, win_end);
             // Collapsed paralogs are not diploid; in tumor-normal mode fall back to local assembly
             // so amplified tumor regions are not dropped silently.
             let max_reads = 2.0 * profile.mean_depth * ref_win.len() as f64 / profile.read_len as f64;
@@ -511,6 +523,11 @@ fn flush_ready_loci(
                 continue;
             }
             let loc = RepeatLocus { win_start, ref_win, core: (cs - ws, ce - ws) };
+            let wanted = if profile.germline { wanted_mates(tid, &loc, &reads, profile) } else { Vec::new() };
+            if wanted.len() >= profile.min_combined_support() {
+                deferred.push(DeferredRepeat { tid, win_start, win_end, core: loc.core, reported_to, wanted });
+                continue;
+            }
             out.extend(call_repeat_locus(tid, &loc, &reads, profile).into_iter().filter(|c| c.pos > reported_to));
             continue;
         }
@@ -616,6 +633,7 @@ pub fn extract_evidence(
                 fasta,
                 profile,
                 &mut ev.assembled_svs,
+                &mut ev.deferred_repeats,
                 &mut repeats,
             );
         }
@@ -1057,6 +1075,7 @@ pub fn extract_evidence(
             fasta,
             profile,
             &mut ev.assembled_svs,
+            &mut ev.deferred_repeats,
             &mut repeats,
         );
     }

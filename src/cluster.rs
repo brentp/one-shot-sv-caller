@@ -1,6 +1,7 @@
 use crate::assemble::{assemble_opposing_clip_indels, build_ins_consensus};
 use crate::evidence::{ChunkEvidence, Dir, DiscPair, IndelEv, SplitEv};
 use crate::hts::{revcomp, FastaReader};
+use crate::local_asm::AssembledSv;
 use crate::repeat_asm::{repeat_interval, RepeatCall, MAX_CORE};
 use crate::stats::SampleProfile;
 use std::cmp::Reverse;
@@ -677,23 +678,26 @@ pub fn call_contig_candidates(
     }
 
     let mut out = dedup_candidates(cands);
-    out.extend(repeat_svs.into_iter().map(|a| {
-        let net = a.alt_seq.len() as i64 - a.ref_seq.len() as i64;
-        SvCandidate {
-            tid1: a.tid,
-            pos1: a.pos,
-            tid2: a.tid,
-            pos2: a.pos + 1 + (-net).max(0),
-            svtype: if net > 0 { SvType::Ins } else { SvType::Del },
-            svlen: net,
-            ref_seq: a.ref_seq,
-            alt_seq: a.alt_seq,
-            asm_count: a.repeat.as_ref().map_or(0, |r| r.support),
-            repeat: a.repeat,
-            ..Default::default()
-        }
-    }));
+    out.extend(repeat_svs.into_iter().map(repeat_candidate));
     out
+}
+
+/// Candidate for an allele from repeat assembly.
+pub fn repeat_candidate(a: AssembledSv) -> SvCandidate {
+    let net = a.alt_seq.len() as i64 - a.ref_seq.len() as i64;
+    SvCandidate {
+        tid1: a.tid,
+        pos1: a.pos,
+        tid2: a.tid,
+        pos2: a.pos + 1 + (-net).max(0),
+        svtype: if net > 0 { SvType::Ins } else { SvType::Del },
+        svlen: net,
+        ref_seq: a.ref_seq,
+        alt_seq: a.alt_seq,
+        asm_count: a.repeat.as_ref().map_or(0, |r| r.support),
+        repeat: a.repeat,
+        ..Default::default()
+    }
 }
 
 /// Deduplicate passing repeat-assembly calls emitted for the same allele by distinct repeat cores
@@ -741,7 +745,7 @@ fn dedup_overlapping_repeat_cores(cands: &mut Vec<SvCandidate>) {
     });
 }
 
-/// Arbitrate overlapping passing calls across callers after junction calibration:
+/// Arbitrate overlapping passing calls across callers after the junction test:
 /// 1. Passing recruited insertions supersede nearby/same-core INS and local DUP calls (always
 ///    within 50 bp or when homozygous 1/1, otherwise requiring compatible length to preserve
 ///    compound hets), homozygous 1/1 recruited insertions supersede conflicting repeat DELs, and
@@ -1591,13 +1595,9 @@ mod tests {
             repeat: Some(RepeatCall {
                 gt: "0/1",
                 support: 10,
-                hap_depth: 15.0,
-                unexplained: 5,
                 core,
-                margin: 10.0,
-                gain: 10.0,
-                balanced: false,
                 prob,
+                ..Default::default()
             }),
             ..Default::default()
         };

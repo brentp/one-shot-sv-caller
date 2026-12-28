@@ -12,7 +12,7 @@ use crate::hts::{
     BAM_FSECONDARY, BAM_FSUPPLEMENTARY, BAM_FUNMAP, CIGAR_H, CIGAR_S,
 };
 use crate::local_asm::{FxHashMap, HapIndex, LocalRead};
-use crate::repeat_asm::{repeat_interval, JunctionEvidence, RepeatCall, MAX_CORE, MAX_PERIOD, MIN_CALL_PROB, MIN_JUNCTION_TEST_PROB};
+use crate::repeat_asm::{repeat_interval, MAX_CORE, MAX_PERIOD};
 use crate::stats::SampleProfile;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -422,10 +422,8 @@ fn min_support(c: &SvCandidate, has_normal: bool, profile: &SampleProfile) -> Op
         && changes_length(c.svlen.abs() - c.ins_seq.len() as i64, profile)
         && !needs_pairs(c, profile);
     match c.filter {
-        // Repeat alleles calibrate probability with junction counts, and when a matched normal is
-        // present, passing calls are also classified against the normal to separate somatic from germline.
-        _ if c.repeat.as_ref().is_some_and(|r| r.prob >= MIN_JUNCTION_TEST_PROB) => Some(profile.min_sr_support()),
-        _ if c.repeat.is_some() => None,
+        // The sample's reads were already weighed when a repeat was assembled
+        "PASS" if c.repeat.is_some() && !has_normal => None,
         "PASS" => Some(profile.min_sr_support()),
         _ if c.imprecise => None,
         "LOW_SUPPORT" if c.exact_support() >= 2 && (c.pe_count >= 2 || has_length) => Some(profile.min_combined_support()),
@@ -451,40 +449,6 @@ fn count_normal(
         (Some(n1), Some(n2)) => Ok(junction.count(reader, [n1, n2], profile)?.map(Some).ok_or("HIGH_DEPTH")),
         _ => Ok(Err("UNINFORMATIVE_NORMAL")),
     }
-}
-
-/// Recalibrate a repeat-assembly candidate's probability using junction fragment counts,
-/// and when a matched normal is present, classify calibrated passing calls against the normal.
-#[allow(clippy::too_many_arguments)]
-fn test_repeat_junction(
-    c: &SvCandidate,
-    r: &RepeatCall,
-    min_support: usize,
-    tumor: &mut BamReader,
-    normal: Option<&mut BamReader>,
-    normal_info: Option<&(Vec<Option<i32>>, SampleProfile)>,
-    fasta: &FastaReader,
-    contigs: &[(String, i64)],
-    profile: &SampleProfile,
-) -> Result<(f64, &'static str), String> {
-    let Some(j) = Junction::new(c, contigs, fasta, profile) else {
-        return Ok((r.prob, if normal.is_some() { "UNCONFIRMED_ALLELE" } else { c.filter }));
-    };
-    let Some(t) = j.count(tumor, [c.tid1, c.tid2], profile)? else {
-        return Ok((r.prob, "HIGH_DEPTH"));
-    };
-    let evidence =
-        JunctionEvidence { unique_alt: t.unique, reference: t.reference / j.refs.len(), length_llr: t.length_llr };
-    let p = r.probability(c.svlen, profile.read_len, Some(&evidence));
-    if p < MIN_CALL_PROB {
-        return Ok((p, "LOW_REPEAT_PROB"));
-    }
-    let filter = match count_normal(&j, c, normal, normal_info)? {
-        Ok(None) => "PASS",
-        Ok(Some(n)) => classify(&t, Some(&n), min_support, j.min_length_llr(profile)),
-        Err(reason) => reason,
-    };
-    Ok((p, filter))
 }
 
 /// Test passing candidates, and those removed for indirect reasons, on their junction. Set the filter of those that
@@ -517,15 +481,8 @@ pub fn test_junctions(
         let fasta = FastaReader::open(ref_fa)?;
         while let Some(&(i, min_support)) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
             let c = &cands[i];
-            if let Some(r) = &c.repeat {
-                let (prob, filter) = test_repeat_junction(
-                    c, r, min_support, &mut tumor, normal.as_mut(), normal_info.as_ref(), &fasta, contigs, profile,
-                )?;
-                found.lock().unwrap().push((i, filter, (0, 0), Some(prob)));
-                continue;
-            }
             let Some(junction) = Junction::new(c, contigs, &fasta, profile) else {
-                found.lock().unwrap().push((i, "UNCONFIRMED_ALLELE", (0, 0), None));
+                found.lock().unwrap().push((i, "UNCONFIRMED_ALLELE", (0, 0)));
                 continue;
             };
             let sample = junction.count(&mut tumor, [c.tid1, c.tid2], profile)?;
@@ -553,7 +510,7 @@ pub fn test_junctions(
                 (None, _) => "HIGH_DEPTH",
                 (_, Err(reason)) => reason,
             };
-            found.lock().unwrap().push((i, filter, seen, None));
+            found.lock().unwrap().push((i, filter, seen));
         }
         Ok(())
     };
@@ -561,11 +518,9 @@ pub fn test_junctions(
         let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
         handles.into_iter().try_for_each(|h| h.join().expect("junction worker panicked"))
     })?;
-    for (i, filter, (alt, reference), repeat_prob) in found.into_inner().unwrap() {
+    for (i, filter, (alt, reference)) in found.into_inner().unwrap() {
         let c = &mut cands[i];
-        if let (Some(r), Some(p)) = (&mut c.repeat, repeat_prob) {
-            r.prob = p;
-        } else if c.filter != "PASS" && alt > 0 {
+        if c.filter != "PASS" && alt > 0 {
             (c.ref_reads, c.vaf) = (reference, alt as f32 / (alt + reference) as f32);
             c.local_dp = c.local_dp.max(c.total_support() + reference);
             c.gt = c.recruited_gt.unwrap_or(genotype(c.vaf, reference));
@@ -589,7 +544,7 @@ mod tests {
     }
 
     fn read(seq: &[u8], pos: i64, isize: i32) -> LocalRead {
-        LocalRead { pos, ref_end: pos + seq.len() as i64, isize, mapq: 60, flag: 0, qhash: 0, seq: seq.to_vec() }
+        LocalRead { pos, ref_end: pos + seq.len() as i64, isize, mtid: -1, mpos: -1, mapq: 60, flag: 0, qhash: 0, seq: seq.to_vec(), qual: vec![37; seq.len()] }
     }
 
     /// Junction with breakends at `pos` (`None` for `ins` if imprecise) on one or two contigs.
@@ -739,41 +694,10 @@ mod tests {
         assert_eq!(min_support(&huge, false, &p), None);
         assert_eq!(min_support(&huge, true, &p), None);
         assert!(needs_pairs(&huge, &p));
-        // Repeat assembly calls above MIN_JUNCTION_TEST_PROB are junction-tested in all modes
-        let rep = SvCandidate {
-            filter: "PASS",
-            repeat: Some(crate::repeat_asm::RepeatCall {
-                gt: "0/1",
-                support: 8,
-                margin: 12.0,
-                gain: 20.0,
-                balanced: false,
-                prob: 0.6,
-                hap_depth: 15.0,
-                unexplained: 1,
-                core: (1000, 1200),
-            }),
-            ..Default::default()
-        };
-        assert_eq!(min_support(&rep, false, &p), Some(3));
-        assert_eq!(min_support(&rep, true, &p), Some(3));
-        let low_rep = SvCandidate {
-            filter: "LOW_REPEAT_PROB",
-            repeat: Some(crate::repeat_asm::RepeatCall {
-                gt: "0/1",
-                support: 1,
-                margin: -5.0,
-                gain: 0.0,
-                balanced: false,
-                prob: 0.01,
-                hap_depth: 15.0,
-                unexplained: 10,
-                core: (1000, 1200),
-            }),
-            ..Default::default()
-        };
-        assert_eq!(min_support(&low_rep, false, &p), None);
-        assert_eq!(min_support(&low_rep, true, &p), None);
+        // Alleles from repeat assembly are only tested with a normal, and only if they are probable
+        let rep = |filter| SvCandidate { filter, repeat: Some(Default::default()), ..Default::default() };
+        assert_eq!([false, true].map(|normal| min_support(&rep("PASS"), normal, &p)), [None, Some(3)]);
+        assert_eq!(min_support(&rep("LOW_REPEAT_PROB"), true, &p), None);
     }
 
     #[test]

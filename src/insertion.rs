@@ -71,14 +71,14 @@ struct Mate {
 
 /// Mapped mate to fetch: where it lies, how to recognise and orient it, and the locus it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Wanted {
-    tid: i32,
-    pos: i64,
-    qhash: u64,
-    is_read1: bool,
-    flip: bool,
-    locus: usize,
-    slot: usize, // index into the locus's pool
+pub struct Wanted {
+    pub tid: i32,
+    pub pos: i64,
+    pub qhash: u64,
+    pub is_read1: bool,
+    pub flip: bool,
+    pub locus: usize,
+    pub slot: usize, // index into the locus's pool
 }
 
 /// Candidate insertion with everything its assembly needs apart from the sequences of mapped mates.
@@ -764,12 +764,15 @@ impl Walk {
     }
 }
 
+/// Fetched mate: locus, slot, sequence and base qualities.
+pub type Fetched = (usize, usize, Vec<u8>, Vec<u8>);
+
 /// Read the primary records of one run of nearby wanted mates, appending (locus, pool slot, sequence).
 fn fetch_group(
     reader: &mut BamReader,
     group: &[Wanted],
     profile: &SampleProfile,
-    found: &mut Vec<(usize, usize, Vec<u8>)>,
+    found: &mut Vec<Fetched>,
 ) -> Result<(), String> {
     let mut walk = Walk::new(reader, group[0].tid, group[0].pos, group[group.len() - 1].pos + 1, profile)?;
     let mut seq = Vec::new();
@@ -785,7 +788,12 @@ fn fetch_group(
             if w.qhash == qhash && w.is_read1 == is_read1 {
                 reader.seq_into(&mut seq);
                 mask_low_quality(&mut seq, reader.qual());
-                found.push((w.locus, w.slot, if w.flip { revcomp(&seq) } else { seq.clone() }));
+                let (mut mate, mut qual) = (seq.clone(), reader.qual().to_vec());
+                if w.flip {
+                    mate = revcomp(&mate);
+                    qual.reverse();
+                }
+                found.push((w.locus, w.slot, mate, qual));
             }
         }
     }
@@ -1241,6 +1249,27 @@ fn check(
     }))
 }
 
+/// Fetch mapped mates in one pass in coordinate order.
+pub fn fetch_wanted(
+    mut wanted: Vec<Wanted>,
+    bam: &str,
+    ref_fa: &str,
+    profile: &SampleProfile,
+    threads: usize,
+) -> Result<Vec<Fetched>, String> {
+    wanted.sort_unstable();
+    let groups: Vec<&[Wanted]> =
+        wanted.chunk_by(|a, b| profile.read_on((a.tid, a.pos), (b.tid, b.pos))).collect();
+    let found = Mutex::new(Vec::new());
+    parallel(groups.len(), threads, bam, ref_fa, true, |i, reader, _| {
+        let mut local = Vec::new();
+        fetch_group(reader, groups[i], profile, &mut local)?;
+        found.lock().unwrap().append(&mut local);
+        Ok(())
+    })?;
+    Ok(found.into_inner().unwrap())
+}
+
 /// Resolve all candidate loci of the run. Mates are fetched in one pass over the alignment file in
 /// coordinate order, so that each part of it is decoded at most once however many loci point there.
 pub fn call_insertions(
@@ -1259,18 +1288,8 @@ pub fn call_insertions(
         .enumerate()
         .flat_map(|(i, l)| l.wanted.iter().map(move |w| Wanted { locus: i, ..*w }))
         .collect();
-    let fetch = |mut wanted: Vec<Wanted>, loci: &mut [Locus]| -> Result<(), String> {
-        wanted.sort_unstable();
-        let groups: Vec<&[Wanted]> =
-            wanted.chunk_by(|a, b| profile.read_on((a.tid, a.pos), (b.tid, b.pos))).collect();
-        let found = Mutex::new(Vec::new());
-        parallel(groups.len(), threads, bam, ref_fa, true, |i, reader, _| {
-            let mut local = Vec::new();
-            fetch_group(reader, groups[i], profile, &mut local)?;
-            found.lock().unwrap().append(&mut local);
-            Ok(())
-        })?;
-        for (locus, slot, seq) in found.into_inner().unwrap() {
+    let fetch = |wanted: Vec<Wanted>, loci: &mut [Locus]| -> Result<(), String> {
+        for (locus, slot, seq, _) in fetch_wanted(wanted, bam, ref_fa, profile, threads)? {
             loci[locus].pool[slot] = seq;
         }
         Ok(())

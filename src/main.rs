@@ -12,13 +12,14 @@ mod vcf;
 
 use crate::cluster::{
     call_contig_candidates, cluster_pairs_and_merge, cluster_splits, drop_chained_pairs,
-    reconstruct_templated_insertions, report_tandem_copies, resolve_overlapping_calls,
+    reconstruct_templated_insertions, repeat_candidate, report_tandem_copies, resolve_overlapping_calls,
 };
 use crate::evidence::{extract_evidence, read_margin, ChunkEvidence};
 use crate::filter::filter_and_genotype;
 use crate::hts::{parallel, BamReader, FastaReader};
 use crate::insertion::{call_insertions, find_loci};
 use crate::junction::test_junctions;
+use crate::repeat_asm::call_deferred_repeats;
 use crate::stats::SampleProfile;
 use crate::vcf::write_vcf;
 use std::collections::HashMap;
@@ -247,8 +248,9 @@ fn main() {
         splits.append(&mut ev.inter_splits);
         pairs.append(&mut ev.inter_pairs);
         let loci = find_loci(*tid, &ev, &profile);
+        let deferred = std::mem::take(&mut ev.deferred_repeats);
         let cands = call_contig_candidates(ev, *tid, chrom, fasta, &profile);
-        called.lock().unwrap().push((*chunk, cands, splits, pairs, loci));
+        called.lock().unwrap().push((*chunk, cands, splits, pairs, loci, deferred));
         Ok(())
     })
     .expect("evidence extraction failed");
@@ -256,12 +258,14 @@ fn main() {
     // In genome order, whichever thread was first
     let mut called = called.into_inner().unwrap();
     called.sort_by_key(|c| c.0);
-    let (mut all_cands, mut global_splits, mut global_pairs, mut loci) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (_, mut cands, mut splits, mut pairs, mut l) in called {
+    let (mut all_cands, mut global_splits, mut global_pairs, mut loci, mut deferred_repeats) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (_, mut cands, mut splits, mut pairs, mut l, mut dr) in called {
         all_cands.append(&mut cands);
         global_splits.append(&mut splits);
         global_pairs.append(&mut pairs);
         loci.append(&mut l);
+        deferred_repeats.append(&mut dr);
     }
     eprintln!(
         "[ossv] Extracted {} intra-chunk candidates, {} global splits, {} global pairs ({:.1}s)",
@@ -285,8 +289,17 @@ fn main() {
         n_loci,
         t0.elapsed().as_secs_f64()
     );
+    let repeat_svs = call_deferred_repeats(&deferred_repeats, &cfg.bam, &cfg.ref_fa, &contigs, &profile, cfg.threads)
+        .expect("repeat assembly failed");
+    eprintln!(
+        "[ossv] Resolved {} calls from {} deferred repeat loci ({:.1}s)",
+        repeat_svs.len(),
+        deferred_repeats.len(),
+        t0.elapsed().as_secs_f64()
+    );
     let fasta = FastaReader::open(&cfg.ref_fa).expect("open fasta");
     reconstruct_templated_insertions(&mut all_cands, &contigs, &fasta);
+    all_cands.extend(repeat_svs.into_iter().map(repeat_candidate));
     all_cands.append(&mut ins);
     all_cands.sort_by_key(|c| (c.tid1, c.pos1, c.tid2, c.pos2));
 
