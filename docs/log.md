@@ -47,3 +47,5 @@ fd7b696,Idea AF alone: base-quality-aware mismatches + threaded haplotypes + cos
 2c17a2a,Ideas AE+AB+AF combined (HG002 30x BAM chr21+22: +0.85P +2.79R vs 7d0a360). Intercept -5.09 chosen from three gate runs: -4.89 77.87/53.61; -5.29 81.17/51.17,80.06,52.22,HG002
 2c17a2a,Ideas AE+AB+AF combined (COLO829 chr20 TN unchanged: 6/6 TP 1 FP),85.71,100.00,COLO829-TN
 2c17a2a,Ideas AE+AB+AF combined (COLO829 chr20 TO: 5/6 TP 786 FP: 607 germline 179 not; before 895 FP),0.63,83.33,COLO829-TO
+ad3ceec,Idea AG failed: score repeat reads only up to where base qualities collapse; mates of clipped anchors; misfit and agreement features; refitted probability (recall +2.9 but precision -3.2; only +0.5 recall at equal precision; the dev gain 81.70/57.90 was mostly in-sample; fetching more reads has a ceiling of about 29 of 514 missed events even when the truth selects them),76.87,55.09,HG002
+ad3ceec,Idea AG failed: same build on chr20 only (6/6 events; 2 FP),75.00,100.00,COLO829-TN
